@@ -1,0 +1,12 @@
+#!/bin/sh
+/etc/init.d/nvr-mergerfs enable || true
+/usr/sbin/cctv-nvr-genconfig.sh || true
+/etc/init.d/mediamtx enable || true
+/etc/init.d/cron enable || true
+
+if ! uci -q get ucitrack.@cctv_nvr[0] >/dev/null 2>&1; then
+	uci add ucitrack cctv_nvr >/dev/null
+	uci set ucitrack.@cctv_nvr[-1].init='mediamtx'
+	uci commit ucitrack
+fi
+exit 0

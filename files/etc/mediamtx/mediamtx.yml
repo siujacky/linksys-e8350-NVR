@@ -1,0 +1,61 @@
+################################################################################
+# MediaMTX v1.21.4 - OpenWrt Linksys E8350/E8400 Headless NVR Config
+# Full reference options: /etc/mediamtx/mediamtx.yml.reference
+# Tip: You can also override this by placing a copy at /mnt/ssd/mediamtx.yml
+################################################################################
+
+logLevel: info
+logDestinations: [stdout]
+
+# Local management API (bound to localhost by default for safety)
+api: yes
+apiAddress: 127.0.0.1:9997
+
+# Playback server for downloading/scrubbing recorded fMP4 segments
+playback: yes
+playbackAddress: :9996
+
+# Core streaming protocols (disable unused RTMP/SRT to save RAM on router)
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+rtmp: no
+srt: no
+
+hls: yes
+hlsAddress: :8888
+hlsVariant: lowLatency
+hlsSegmentCount: 4
+hlsSegmentDuration: 1s
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+
+pathDefaults:
+  sourceOnDemand: no
+  # Recording is OFF by default so internal flash/tmpfs is never filled before you mount SSD/HDD.
+  # Enable per-camera (or here) once your SSD/HDD is mounted at /mnt/ssd or /mnt/hdd!
+  record: no
+  recordPath: /mnt/ssd/recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+  recordFormat: fmp4
+  recordPartDuration: 1s
+  recordSegmentDuration: 10m
+  recordDeleteAfter: 0s
+
+paths:
+  # Example camera entries (uncomment and replace with your camera RTSP URLs):
+  #
+  # cam1_main:
+  #   source: rtsp://admin:password@10.10.20.11:554/stream1
+  #   rtspTransport: tcp
+  #   record: yes
+  #
+  # cam1_sub:
+  #   source: rtsp://admin:password@10.10.20.11:554/stream2
+  #   rtspTransport: tcp
+  #   record: no
+  #
+  # Allow ad-hoc test streams or dynamic paths if desired:
+  all_others:

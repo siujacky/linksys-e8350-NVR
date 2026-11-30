@@ -1,0 +1,32 @@
+#!/bin/sh
+# Move uhttpd behind nginx (127.0.0.1:8081) so nginx serves :80/:443, LuCI, and /proxy/<mac>/
+
+mkdir -p /etc/nginx/cam_proxies /etc/nginx/cam_talk /var/log/nginx /var/lib/nginx
+
+# Ensure TLS cert exists for nginx :443 before uhttpd relinquishes :443
+if [ ! -s /etc/nginx/conf.d/_lan.crt ] || [ ! -s /etc/nginx/conf.d/_lan.key ]; then
+	if command -v px5g-mbedtls >/dev/null 2>&1; then
+		px5g-mbedtls selfsigned -days 3650 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+			-keyout /etc/nginx/conf.d/_lan.key -out /etc/nginx/conf.d/_lan.crt \
+			-subj "/C=ZZ/ST=Somewhere/L=Unknown/O=CCTV-NVR/CN=CCTV-NVR" 2>/dev/null || true
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl req -x509 -nodes -days 3650 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+			-keyout /etc/nginx/conf.d/_lan.key -out /etc/nginx/conf.d/_lan.crt \
+			-subj "/CN=CCTV-NVR" 2>/dev/null || true
+	fi
+fi
+
+uci -q delete uhttpd.main.listen_http
+uci -q delete uhttpd.main.listen_https
+uci add_list uhttpd.main.listen_http='127.0.0.1:8081'
+uci set uhttpd.main.redirect_https='0'
+uci set uhttpd.main.network_timeout='60'
+uci set uhttpd.main.script_timeout='90'
+uci commit uhttpd
+
+uci -q set nginx.global=main
+uci -q set nginx.global.uci_enable='false'
+uci commit nginx
+
+[ -x /etc/init.d/nginx ] && /etc/init.d/nginx enable
+exit 0

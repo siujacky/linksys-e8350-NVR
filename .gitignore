@@ -1,0 +1,20 @@
+# Compiled firmware images & binaries (attached to GitHub Releases)
+*.bin
+*.apk
+*.ipk
+*.tar.gz
+*.tar.xz
+*.tar.zst
+
+# Prebuilt ARM binaries placed into files/ during OpenWrt build
+files/usr/bin/mediamtx
+files/usr/bin/mergerfs
+files/usr/bin/mergerfs-fusermount
+files/sbin/mount.mergerfs
+
+# Local runtime / build artifacts
+openwrt/
+build/
+tmp/
+.DS_Store
+Thumbs.db

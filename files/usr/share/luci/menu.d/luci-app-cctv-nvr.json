@@ -1,0 +1,60 @@
+{
+	"admin/cctv_nvr": {
+		"title": "CCTV NVR",
+		"order": 45,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-cctv-nvr" ]
+		}
+	},
+	"admin/cctv_nvr/live": {
+		"title": "Live & Timeline",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/live"
+		}
+	},
+	"admin/cctv_nvr/overview": {
+		"title": "Overview & Control",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/overview"
+		}
+	},
+	"admin/cctv_nvr/camnet": {
+		"title": "Camera Network & Setup",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/camnet"
+		}
+	},
+	"admin/cctv_nvr/cameras": {
+		"title": "Cameras & Settings",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/cameras"
+		}
+	},
+	"admin/cctv_nvr/storage": {
+		"title": "Storage & Format",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/storage"
+		}
+	},
+	"admin/cctv_nvr/recordings": {
+		"title": "Recordings & Cleanup",
+		"order": 6,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/recordings"
+		}
+	}
+}

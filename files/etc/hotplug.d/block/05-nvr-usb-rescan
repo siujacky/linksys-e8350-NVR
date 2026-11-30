@@ -1,0 +1,20 @@
+#!/bin/sh
+# Rescan USB-SATA bridges (e.g. ASMedia ASM1153E) that enumerate before the SATA drive finishes spinning up
+[ "$ACTION" = "add" ] || exit 0
+case "$DEVNAME" in
+	sd[a-z]) ;;
+	*) exit 0 ;;
+esac
+SZ=$(cat "/sys/block/${DEVNAME}/size" 2>/dev/null || echo 0)
+if [ "$SZ" = "0" ]; then
+	(
+		sleep 3
+		if [ "$(cat "/sys/block/${DEVNAME}/size" 2>/dev/null || echo 0)" = "0" ]; then
+			echo 1 > "/sys/block/${DEVNAME}/device/rescan" 2>/dev/null || true
+			sleep 2
+			/sbin/block mount >/dev/null 2>&1 || true
+			/etc/init.d/nvr-mergerfs start >/dev/null 2>&1 || true
+		fi
+	) &
+fi
+exit 0

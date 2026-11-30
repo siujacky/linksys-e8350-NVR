@@ -1,0 +1,16 @@
+#!/bin/sh
+# Lightweight OpenWrt mountpoint helper (checks /proc/mounts)
+QUIET=0
+if [ "$1" = "-q" ]; then
+	QUIET=1
+	shift
+fi
+TARGET="${1%/}"
+[ -n "$TARGET" ] || TARGET="/"
+if awk -v mp="$TARGET" '$2 == mp { found=1; exit } END { exit !found }' /proc/mounts; then
+	[ "$QUIET" -eq 1 ] || echo "$TARGET is a mountpoint"
+	exit 0
+else
+	[ "$QUIET" -eq 1 ] || echo "$TARGET is not a mountpoint"
+	exit 1
+fi

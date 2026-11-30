@@ -1,0 +1,180 @@
+#!/bin/sh
+# First-boot network & air-gap firewall configuration for Linksys E8350/E8400 CCTV NVR:
+#   - Physical WAN port ('wan')         -> Home LAN / Management (DHCP + static fallback 192.168.199.1/24)
+#   - Physical LAN 1-4 + 2.4GHz Wi-Fi   -> Isolated Camera LAN ('br-camlan', 10.10.20.1/24)
+#   - Firewall4 enforces strict air-gap: zero forwarding from camlan to Home LAN or Internet.
+
+# 1. Hostname & hand over UDP 123 NTP to chrony
+uci set system.@system[0].hostname='CCTV-NVR'
+uci set system.ntp.enabled='0'
+uci set system.ntp.enable_server='0'
+uci commit system
+/etc/init.d/sysntpd disable 2>/dev/null || true
+
+# 2. Network interfaces (preserve all per-port conduit & MAC device sections!)
+i=0
+has_cam_br=0
+while uci -q get "network.@device[$i]" >/dev/null 2>&1; do
+	dname="$(uci -q get "network.@device[$i].name")"
+	if [ "$dname" = "br-lan" ]; then
+		uci set "network.@device[$i].name=br-camlan"
+		has_cam_br=1
+	elif [ "$dname" = "br-camlan" ]; then
+		has_cam_br=1
+	fi
+	i=$((i + 1))
+done
+
+if [ "$has_cam_br" = "0" ]; then
+	uci add network device >/dev/null
+	uci set network.@device[-1].name='br-camlan'
+	uci set network.@device[-1].type='bridge'
+	uci add_list network.@device[-1].ports='lan1'
+	uci add_list network.@device[-1].ports='lan2'
+	uci add_list network.@device[-1].ports='lan3'
+	uci add_list network.@device[-1].ports='lan4'
+fi
+
+uci -q delete network.wan
+uci -q delete network.wan6
+uci -q delete network.lan
+uci -q delete network.lan_fallback
+uci -q delete network.camlan
+
+# Physical WAN port -> Home LAN / Management (gets DHCP IP from home router)
+uci set network.lan='interface'
+uci set network.lan.device='wan'
+uci set network.lan.proto='dhcp'
+uci set network.lan.hostname='CCTV-NVR'
+
+# Emergency conflict-free static IP on the same physical WAN port (for direct PC connection)
+uci set network.lan_fallback='interface'
+uci set network.lan_fallback.device='wan'
+uci set network.lan_fallback.proto='static'
+uci set network.lan_fallback.ipaddr='192.168.199.1'
+uci set network.lan_fallback.netmask='255.255.255.0'
+
+# Physical LAN 1-4 + Wi-Fi -> Isolated Camera LAN
+uci set network.camlan='interface'
+uci set network.camlan.device='br-camlan'
+uci set network.camlan.proto='static'
+uci set network.camlan.ipaddr='10.10.20.1'
+uci set network.camlan.netmask='255.255.255.0'
+uci set network.camlan.delegate='0'
+uci commit network
+
+# 3. DHCP: disable on Home LAN (never fight home router); serve isolated DHCP on camlan
+#    with NO default gateway (option 3 empty), NO DNS (option 6 empty), and local NTP (option 42).
+uci -q delete dhcp.wan
+uci -q delete dhcp.lan
+uci set dhcp.lan='dhcp'
+uci set dhcp.lan.interface='lan'
+uci set dhcp.lan.ignore='1'
+
+uci -q delete dhcp.lan_fallback
+uci set dhcp.lan_fallback='dhcp'
+uci set dhcp.lan_fallback.interface='lan_fallback'
+uci set dhcp.lan_fallback.ignore='1'
+
+uci -q delete dhcp.camlan
+uci set dhcp.camlan='dhcp'
+uci set dhcp.camlan.interface='camlan'
+uci set dhcp.camlan.start='100'
+uci set dhcp.camlan.limit='140'
+uci set dhcp.camlan.leasetime='12h'
+uci set dhcp.camlan.force='1'
+uci set dhcp.camlan.dhcpv6='disabled'
+uci set dhcp.camlan.ra='disabled'
+uci add_list dhcp.camlan.dhcp_option='3'
+uci add_list dhcp.camlan.dhcp_option='6'
+uci add_list dhcp.camlan.dhcp_option='42,10.10.20.1'
+uci set dhcp.@dnsmasq[0].dhcpscript='/usr/sbin/camlan-dhcp-event.sh'
+mkdir -p /tmp/camlan_new && chmod 0777 /tmp/camlan_new
+uci commit dhcp
+
+# 4. Firewall4: strict air-gap isolation for camlan (ZERO forwarding to lan/Internet)
+while uci -q delete firewall.@forwarding[0]; do :; done
+while uci -q delete firewall.@zone[0]; do :; done
+while uci -q delete firewall.@rule[0]; do :; done
+
+uci set firewall.@defaults[0].synflood_protect='1'
+uci set firewall.@defaults[0].input='REJECT'
+uci set firewall.@defaults[0].output='ACCEPT'
+uci set firewall.@defaults[0].forward='REJECT'
+
+# Zone: Home LAN (physical WAN port) -> LuCI, SSH, Samba4, MediaMTX RTSP/WebRTC/HLS accessible here
+uci add firewall zone >/dev/null
+uci set firewall.@zone[-1].name='lan'
+uci add_list firewall.@zone[-1].network='lan'
+uci add_list firewall.@zone[-1].network='lan_fallback'
+uci set firewall.@zone[-1].input='ACCEPT'
+uci set firewall.@zone[-1].output='ACCEPT'
+uci set firewall.@zone[-1].forward='REJECT'
+uci set firewall.@zone[-1].masq='1' # lan zone masq enables single-IP timed onboarding NAT
+
+# Zone: Isolated Camera LAN (physical LAN 1-4 + Wi-Fi)
+#   - input=REJECT: cameras cannot reach LuCI, SSH, Samba, or MediaMTX ports on route
+#   - output=ACCEPT: router (MediaMTX) initiates outbound connections to cameras
+#   - forward=REJECT: cameras CANNOT route to Home LAN or Internet
+#   - masq=1: allows temporary 1-click Home LAN -> Camera Web-UI setup proxy to work without camera gateway!
+uci add firewall zone >/dev/null
+uci set firewall.@zone[-1].name='camlan'
+uci add_list firewall.@zone[-1].network='camlan'
+uci set firewall.@zone[-1].input='REJECT'
+uci set firewall.@zone[-1].output='ACCEPT'
+uci set firewall.@zone[-1].forward='REJECT'
+uci set firewall.@zone[-1].masq='1'
+
+uci add firewall rule >/dev/null
+uci set firewall.@rule[-1].name='Allow-CamLAN-DHCP'
+uci set firewall.@rule[-1].src='camlan'
+uci set firewall.@rule[-1].proto='udp'
+uci set firewall.@rule[-1].dest_port='67-68'
+uci set firewall.@rule[-1].target='ACCEPT'
+
+uci add firewall rule >/dev/null
+uci set firewall.@rule[-1].name='Allow-CamLAN-NTP'
+uci set firewall.@rule[-1].src='camlan'
+uci set firewall.@rule[-1].proto='udp'
+uci set firewall.@rule[-1].dest_port='123'
+uci set firewall.@rule[-1].target='ACCEPT'
+
+uci add firewall rule >/dev/null
+uci set firewall.@rule[-1].name='Allow-CamLAN-Ping'
+uci set firewall.@rule[-1].src='camlan'
+uci set firewall.@rule[-1].proto='icmp'
+uci set firewall.@rule[-1].icmp_type='echo-request'
+uci set firewall.@rule[-1].target='ACCEPT'
+
+uci commit firewall
+
+# 5. Chrony: allow NTP queries from Home LAN & isolated Camera LAN
+if uci -q get chrony.allow >/dev/null 2>&1; then
+	uci set chrony.allow.interface='lan camlan'
+	uci commit chrony
+fi
+/etc/init.d/chronyd enable 2>/dev/null || true
+
+# 6. Samba4: bind ONLY to Home LAN (never camlan) and share Seamless Pool recordings read-only
+if [ -f /etc/config/samba4 ]; then
+	uci set samba4.@samba[0].interface='lan lan_fallback'
+	uci set samba4.@samba[0].name='CCTV-NVR'
+	uci set samba4.@samba[0].description='CCTV NVR Recordings (Seamless SSD+HDD Pool)'
+	uci -q delete samba4.recordings
+	uci set samba4.recordings='sambashare'
+	uci set samba4.recordings.name='recordings'
+	uci set samba4.recordings.path='/mnt/nvr/recordings'
+	uci set samba4.recordings.browseable='yes'
+	uci set samba4.recordings.read_only='yes'
+	uci set samba4.recordings.guest_ok='yes'
+	uci set samba4.recordings.create_mask='0644'
+	uci set samba4.recordings.dir_mask='0755'
+	uci commit samba4
+fi
+
+# 7. If /etc/config/wireless already exists during uci-defaults, bind it to camlan now too
+if [ -s /etc/config/wireless ] && [ ! -f /etc/cctv-nvr-wifi-init ]; then
+	ACTION=add /etc/hotplug.d/ieee80211/20-cctv-camlan-wifi || true
+fi
+
+exit 0

@@ -1,0 +1,112 @@
+'use strict';
+'require view';
+'require form';
+'require cctv_nvr.apple_ui as apple';
+
+return view.extend({
+	render: function() {
+		apple.injectCss();
+		var m, s, o;
+
+		m = new form.Map('cctv_nvr', '', '');
+
+		s = m.section(form.NamedSection, 'main', 'global', _('MediaMTX Protocols & Storage Tiering'));
+		s.tab('protocols', _('MediaMTX Protocols'));
+		s.tab('tiering', _('Seamless Folder (mergerfs) & Tiering'));
+
+		o = s.taboption('protocols', form.Flag, 'enabled', _('Enable MediaMTX NVR Service'));
+		o.rmempty = false;
+
+		o = s.taboption('protocols', form.Flag, 'custom_yaml', _('Use Custom Raw YAML Override'),
+			_('Uses /etc/mediamtx/mediamtx.custom.yml verbatim instead of UCI settings (editable in Overview -> Edit YAML).'));
+		o.rmempty = false;
+
+		o = s.taboption('protocols', form.ListValue, 'log_level', _('Log Level'));
+		o.value('error', 'Error'); o.value('warn', 'Warning'); o.value('info', 'Info'); o.value('debug', 'Debug');
+		o.default = 'info';
+
+		o = s.taboption('protocols', form.Flag, 'rtsp_enabled', _('Enable RTSP Server')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'rtsp_port', _('RTSP Port (554 -> rtsp://<IP>/cam1)')); o.datatype = 'port'; o.default = '554';
+
+		o = s.taboption('protocols', form.Flag, 'webrtc_enabled', _('Enable WebRTC Live View')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'webrtc_port', _('WebRTC HTTP Port')); o.datatype = 'port'; o.default = '8889';
+		o = s.taboption('protocols', form.Value, 'webrtc_udp_port', _('WebRTC Local UDP Port')); o.datatype = 'port'; o.default = '8189';
+
+		o = s.taboption('protocols', form.Flag, 'hls_enabled', _('Enable HLS Streaming')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'hls_port', _('HLS Port')); o.datatype = 'port'; o.default = '8888';
+		o = s.taboption('protocols', form.ListValue, 'hls_variant', _('HLS Variant'));
+		o.value('lowLatency', 'Low-Latency HLS (fMP4)');
+		o.value('fmp4', 'Standard fMP4');
+		o.value('mpegts', 'Legacy MPEG-TS');
+		o.default = 'lowLatency';
+
+		o = s.taboption('protocols', form.Flag, 'rtmp_enabled', _('Enable RTMP Server')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'rtmp_port', _('RTMP Port')); o.datatype = 'port'; o.default = '1935';
+
+		o = s.taboption('protocols', form.Flag, 'srt_enabled', _('Enable SRT Server')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'srt_port', _('SRT UDP Port')); o.datatype = 'port'; o.default = '8890';
+
+		o = s.taboption('protocols', form.Flag, 'playback_enabled', _('Enable Recording Playback API')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'playback_port', _('Playback Port')); o.datatype = 'port'; o.default = '9996';
+
+		o = s.taboption('protocols', form.Flag, 'metrics_enabled', _('Enable Prometheus Metrics')); o.rmempty = false;
+		o = s.taboption('protocols', form.Value, 'metrics_port', _('Metrics Port')); o.datatype = 'port'; o.default = '9998';
+
+		o = s.taboption('protocols', form.ListValue, 'default_format', _('Default Recording Format'));
+		o.value('fmp4', 'fMP4 (.mp4 — Recommended)');
+		o.value('mpegts', 'MPEG-TS (.ts)');
+		o.default = 'fmp4';
+
+		o = s.taboption('protocols', form.Value, 'default_segment', _('Default Segment Duration')); o.default = '10m';
+
+		o = s.taboption('tiering', form.Flag, 'pool_enabled', _('Enable Seamless Single Folder (mergerfs)'),
+			_('Merges SSD Cache + HDD Archive into /mnt/nvr. New recordings hit SSD first so HDD sleeps; playback sees both drives seamlessly.'));
+		o.rmempty = false;
+
+		o = s.taboption('tiering', form.Value, 'pool_mount', _('Seamless Pool Mountpoint')); o.default = '/mnt/nvr';
+		o = s.taboption('tiering', form.Value, 'pool_minfree', _('SSD Spillover Free-Space Floor')); o.default = '10G';
+		o = s.taboption('tiering', form.Value, 'ssd_mount', _('SSD Cache Mountpoint')); o.default = '/mnt/ssd';
+		o = s.taboption('tiering', form.Value, 'hdd_mount', _('HDD Archive Mountpoint')); o.default = '/mnt/hdd';
+
+		o = s.taboption('tiering', form.Flag, 'tier_enabled', _('Auto-Move Closed Clips SSD → HDD (every 30 min)')); o.rmempty = false;
+		o = s.taboption('tiering', form.Value, 'tier_threshold', _('SSD Move Threshold (%)')); o.datatype = 'range(10,95)'; o.default = '80';
+		o = s.taboption('tiering', form.Value, 'tier_min_age', _('Min Closed Clip Age (minutes)')); o.datatype = 'range(2,120)'; o.default = '15';
+
+		o = s.taboption('tiering', form.Flag, 'prune_enabled', _('Auto-Prune Oldest Clips on HDD (Ring Buffer)')); o.rmempty = false;
+		o = s.taboption('tiering', form.Value, 'prune_threshold', _('HDD Max Usage (%)')); o.datatype = 'range(50,98)'; o.default = '88';
+
+		s = m.section(form.GridSection, 'camera', _('IP Cameras (Proxied to Home LAN as rtsp://<NVR-IP>/<Name>)'));
+		s.anonymous = true;
+		s.addremove = true;
+		s.sortable = true;
+		s.addbtntitle = _('Add Camera');
+
+		o = s.option(form.Flag, 'enabled', _('On')); o.editable = true; o.rmempty = false; o.default = '1';
+		o = s.option(form.Value, 'name', _('Stream Name')); o.rmempty = false; o.placeholder = 'cam1';
+		o = s.option(form.Value, 'source', _('Source URL')); o.rmempty = false; o.placeholder = 'rtsp://admin:pass@10.10.20.11:554/stream1';
+		o = s.option(form.ListValue, 'transport', _('Transport'));
+		o.value('tcp', 'TCP'); o.value('udp', 'UDP'); o.value('automatic', 'Auto');
+		o.default = 'tcp';
+		o = s.option(form.Flag, 'record', _('Record')); o.editable = true; o.rmempty = false; o.default = '1';
+		o = s.option(form.ListValue, 'storage', _('Write Target'));
+		o.value('pool', 'Seamless Pool (/mnt/nvr)');
+		o.value('ssd', 'SSD Cache (/mnt/ssd)');
+		o.value('hdd', 'HDD Archive (/mnt/hdd)');
+		o.default = 'pool';
+		o = s.option(form.Value, 'segment', _('Segment')); o.default = '10m'; o.modalonly = true;
+		o = s.option(form.Value, 'delete_after', _('MediaMTX Retention')); o.default = '0s'; o.modalonly = true;
+
+		return m.render().then(function(mapEl) {
+			return E('div', { 'class': 'nvr-apple nvr-apple-form' }, [
+				E('div', { 'class': 'nvr-hero' }, [
+					E('div', {}, [
+						E('h2', { 'class': 'nvr-hero-title' }, _('Cameras & Settings')),
+						E('p', { 'class': 'nvr-hero-sub' }, _('Configure all MediaMTX v1.21.4 protocols, Seamless SSD → HDD tiering, and camera streams'))
+					]),
+					E('span', { 'class': 'nvr-pill nvr-pill-blue' }, 'rtsp://' + window.location.hostname + '/cam1')
+				]),
+				mapEl
+			]);
+		});
+	}
+});

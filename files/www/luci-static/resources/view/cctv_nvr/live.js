@@ -1,0 +1,1369 @@
+'use strict';
+'require view';
+'require rpc';
+'require ui';
+'require dom';
+'require cctv_nvr.apple_ui as apple';
+'require cctv_nvr.cctv_sd_panel as sdPanel';
+
+var callStatus = rpc.declare({ object: 'luci.cctv_nvr', method: 'status', expect: {} });
+var callGetTimeline = rpc.declare({ object: 'luci.cctv_nvr', method: 'get_timeline', params: ['camera', 'date'], expect: {} });
+var callSdPtz = rpc.declare({ object: 'luci.cctv_nvr', method: 'cctv_sd_ptz', params: ['section', 'action', 'speed'], expect: {} });
+var callSdTalkToken = rpc.declare({ object: 'luci.cctv_nvr', method: 'cctv_sd_talk_token', params: ['section'], expect: {} });
+
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+function fmtHMS(secOfDay) {
+	var s = Math.max(0, Math.min(86399, Math.floor(secOfDay)));
+	var h = Math.floor(s / 3600);
+	var m = Math.floor((s % 3600) / 60);
+	var sc = s % 60;
+	return pad2(h) + ':' + pad2(m) + ':' + pad2(sc);
+}
+function todayLocalStr() {
+	var d = new Date();
+	return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+function localDayStartMs(ymd) {
+	var parts = (ymd || todayLocalStr()).split('-');
+	var y = parseInt(parts[0], 10) || new Date().getFullYear();
+	var m = (parseInt(parts[1], 10) || 1) - 1;
+	var day = parseInt(parts[2], 10) || 1;
+	return new Date(y, m, day, 0, 0, 0, 0).getTime();
+}
+function localNowSecOfDay() {
+	var d = new Date();
+	return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+}
+function localDateStrFromMs(ms) {
+	var d = new Date(ms);
+	return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+/**
+ * Native MediaMTX WHEP WebRTC player (<video> directly — zero iframe overhead!)
+ * Automatically reconnects if camera reboots or momentarily drops.
+ */
+function WhepSession(videoEl, whepUrl, onState) {
+	this.video = videoEl;
+	this.url = whepUrl;
+	this.onState = onState || function() {};
+	this.pc = null;
+	this.closed = false;
+	this.retryTimer = null;
+	this.start();
+}
+
+WhepSession.prototype.start = function() {
+	var self = this;
+	if (self.closed) return;
+	self.cleanupPc();
+	self.onState('connecting', 'Connecting...');
+
+	try {
+		var pc = new RTCPeerConnection({ iceServers: [] });
+		self.pc = pc;
+		pc.addTransceiver('video', { direction: 'recvonly' });
+		pc.addTransceiver('audio', { direction: 'recvonly' });
+
+		pc.ontrack = function(ev) {
+			if (self.closed) return;
+			if (ev.streams && ev.streams[0]) {
+				self.video.srcObject = ev.streams[0];
+			} else {
+				var ms = self.video.srcObject || new MediaStream();
+				ms.addTrack(ev.track);
+				self.video.srcObject = ms;
+			}
+			self.video.play().catch(function() {});
+			self.onState('live', 'LIVE');
+		};
+
+		pc.oniceconnectionstatechange = function() {
+			if (self.closed || !self.pc) return;
+			var st = self.pc.iceConnectionState;
+			if (st === 'connected' || st === 'completed') {
+				self.onState('live', 'LIVE');
+			} else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+				self.scheduleRetry('Reconnecting...');
+			}
+		};
+
+		pc.createOffer().then(function(offer) {
+			return pc.setLocalDescription(offer).then(function() {
+				return new Promise(function(resolve) {
+					if (pc.iceGatheringState === 'complete') return resolve();
+					var done = false;
+					var t = setTimeout(function() { if (!done) { done = true; resolve(); } }, 600);
+					pc.onicegatheringstatechange = function() {
+						if (!done && pc.iceGatheringState === 'complete') { done = true; clearTimeout(t); resolve(); }
+					};
+				});
+			});
+		}).then(function() {
+			if (self.closed) return;
+			return fetch(self.url, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/sdp' },
+				body: pc.localDescription.sdp
+			});
+		}).then(function(resp) {
+			if (self.closed) return;
+			if (!resp || !resp.ok) {
+				throw new Error('HTTP ' + (resp ? resp.status : 'err'));
+			}
+			return resp.text();
+		}).then(function(answerSdp) {
+			if (self.closed || !answerSdp) return;
+			return pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+		}).catch(function(err) {
+			if (!self.closed) self.scheduleRetry('Offline (' + err.message + ')');
+		});
+	} catch (e) {
+		self.scheduleRetry('WebRTC unavailable');
+	}
+};
+
+WhepSession.prototype.scheduleRetry = function(msg) {
+	var self = this;
+	self.onState('offline', msg);
+	self.cleanupPc();
+	if (self.retryTimer) clearTimeout(self.retryTimer);
+	self.retryTimer = setTimeout(function() { self.start(); }, 5000);
+};
+
+WhepSession.prototype.cleanupPc = function() {
+	if (this.pc) {
+		try { this.pc.close(); } catch (e) {}
+		this.pc = null;
+	}
+};
+
+WhepSession.prototype.stop = function() {
+	this.closed = true;
+	if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
+	this.cleanupPc();
+	if (this.video) {
+		try { this.video.srcObject = null; } catch (e) {}
+	}
+};
+
+/* AUDIO_BACKCHANNEL_HELPERS_START */
+function encUlaw(x) {
+	var p = Math.max(-32635, Math.min(32635, Math.round(x * 32768)));
+	var sg = p < 0 ? 128 : 0;
+	if (p < 0) p = -p;
+	p += 132;
+	var e = 7, m = 0x4000;
+	while (e > 0 && !(p & m)) { e--; m >>= 1; }
+	return (~(sg | (e << 4) | ((p >> (e + 3)) & 15))) & 255;
+}
+
+function makeDownsampler8k(srcRate) {
+	var ratio = (srcRate || 48000) / 8000;
+	var pos = 0;
+	var prev = 0;
+	return function(input) {
+		var out = [];
+		var n = input.length;
+		while (pos < n) {
+			var i0 = Math.floor(pos);
+			var frac = pos - i0;
+			var s0 = (i0 < 0) ? prev : input[i0];
+			var s1 = (i0 + 1 < n) ? input[i0 + 1] : s0;
+			out.push(s0 + (s1 - s0) * frac);
+			pos += ratio;
+		}
+		pos -= n;
+		prev = n > 0 ? input[n - 1] : 0;
+		return out;
+	};
+}
+
+function buildPtzPadEl(section, compact) {
+	var el = E('div', { 'class': 'nvr-ptz-overlay' + (compact ? ' compact' : ''), 'style': 'display:none' });
+	el.addEventListener('click', function(ev) { ev.stopPropagation(); });
+	el.addEventListener('pointerdown', function(ev) { ev.stopPropagation(); });
+	function mkBtn(lbl, act, isHold, title) {
+		var b = E('button', { 'type': 'button', 'title': title || act }, lbl);
+		if (isHold) {
+			b.addEventListener('pointerdown', function(ev) {
+				ev.preventDefault();
+				ev.stopPropagation();
+				if (b.setPointerCapture) try { b.setPointerCapture(ev.pointerId); } catch (e) {}
+				callSdPtz(section, act, 0.6);
+			});
+			var stopFn = function(ev) { ev.stopPropagation(); callSdPtz(section, 'stop', 0.6); };
+			b.addEventListener('pointerup', stopFn);
+			b.addEventListener('pointercancel', stopFn);
+		} else {
+			b.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				callSdPtz(section, act, 0.6);
+			});
+		}
+		return b;
+	}
+	dom.content(el, [
+		E('span'), mkBtn('▲', 'up', true, 'Tilt Up'), E('span'),
+		mkBtn('◀', 'left', true, 'Pan Left'), mkBtn('⌂', 'home', false, 'Home Position'), mkBtn('▶', 'right', true, 'Pan Right'),
+		E('span'), mkBtn('▼', 'down', true, 'Tilt Down'), mkBtn('■', 'stop', false, 'Stop PTZ')
+	]);
+	return el;
+}
+
+/**
+ * Shared 2-Way Mic Talk & Loud Alarm Siren controller over Nginx WSS -> cctv-mediad /ws/talk (8kHz PCMU)
+ */
+function CameraAudioBackchannel(section, videoEl, onState) {
+	this.section = section;
+	this.videoEl = videoEl;
+	this.onState = onState || function() {};
+	this.mode = 'idle'; // 'idle' | 'connecting_talk' | 'talking' | 'connecting_alarm' | 'alarm'
+	this.ws = null;
+	this.micStream = null;
+	this.audioCtx = null;
+	this.procNode = null;
+	this.alarmTimer = null;
+	this.safetyTimer = null;
+	this.prevMuted = true;
+}
+
+CameraAudioBackchannel.prototype.stop = function(silent) {
+	var wasActive = (this.mode !== 'idle');
+	this.mode = 'idle';
+	if (this.alarmTimer) { clearInterval(this.alarmTimer); this.alarmTimer = null; }
+	if (this.safetyTimer) { clearTimeout(this.safetyTimer); this.safetyTimer = null; }
+	if (this.procNode) { try { this.procNode.disconnect(); } catch (e) {} this.procNode = null; }
+	if (this.audioCtx) { try { this.audioCtx.close(); } catch (e) {} this.audioCtx = null; }
+	if (this.micStream) {
+		try { this.micStream.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
+		this.micStream = null;
+	}
+	if (this.ws) {
+		var w = this.ws;
+		this.ws = null;
+		w.onclose = null; w.onerror = null; w.onmessage = null;
+		try { w.close(); } catch (e) {}
+	}
+	if (wasActive && this.videoEl && !this.prevMuted) {
+		try { this.videoEl.muted = false; } catch (e) {}
+	}
+	if (!silent) this.onState('idle', '');
+};
+
+CameraAudioBackchannel.prototype._openTalkWs = function(targetMode, onReady) {
+	var self = this;
+	callSdTalkToken(self.section).then(function(r) {
+		if (self.mode !== targetMode) return;
+		if (!r || r.code !== 0 || !r.token || !r.ws_path) {
+			var errMsg = (r && r.output) || 'Could not get camera talk token.';
+			self.stop(true);
+			self.onState('error', errMsg);
+			return;
+		}
+		var wsProto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
+		var wsUrl = wsProto + '//' + window.location.host + r.ws_path;
+		var ws = new WebSocket(wsUrl, ['cctv1', r.token]);
+		ws.binaryType = 'arraybuffer';
+		self.ws = ws;
+
+		ws.onmessage = function(ev) {
+			if (ws !== self.ws || typeof ev.data !== 'string') return;
+			try {
+				var msg = JSON.parse(ev.data);
+				if (msg.type === 'error') {
+					self.stop(true);
+					self.onState('error', msg.error || 'Camera rejected audio channel');
+				} else if (msg.type === 'ready') {
+					onReady(ws);
+				}
+			} catch (e) {}
+		};
+		ws.onerror = function() {
+			if (ws === self.ws) {
+				self.stop(true);
+				self.onState('error', 'WebSocket talk connection failed');
+			}
+		};
+		ws.onclose = function() {
+			if (ws === self.ws) self.stop(false);
+		};
+	}).catch(function(err) {
+		self.stop(true);
+		self.onState('error', (err && err.message) || 'Talk token RPC failed');
+	});
+};
+
+CameraAudioBackchannel.prototype.toggleTalk = function() {
+	var self = this;
+	if (self.mode === 'talking' || self.mode === 'connecting_talk') {
+		self.stop(false);
+		return;
+	}
+	self.stop(true);
+
+	if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+		self.onState('need_https', 'Microphone requires HTTPS on LAN');
+		return;
+	}
+
+	self.mode = 'connecting_talk';
+	self.onState('connecting_talk', 'Opening microphone...');
+
+	navigator.mediaDevices.getUserMedia({
+		audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+	}).then(function(stream) {
+		if (self.mode !== 'connecting_talk') {
+			stream.getTracks().forEach(function(t) { t.stop(); });
+			return;
+		}
+		self.micStream = stream;
+		self._openTalkWs('connecting_talk', function(ws) {
+			if (self.mode !== 'connecting_talk' || !self.micStream) return;
+			self.mode = 'talking';
+			if (self.videoEl) {
+				self.prevMuted = !!self.videoEl.muted;
+				self.videoEl.muted = true; // half-duplex echo protection
+			}
+			self.onState('talking', '2-Way Talk LIVE');
+
+			var AC = window.AudioContext || window.webkitAudioContext;
+			var ctx = new AC();
+			self.audioCtx = ctx;
+			var src = ctx.createMediaStreamSource(self.micStream);
+			var sp = ctx.createScriptProcessor(2048, 1, 1);
+			var down = makeDownsampler8k(ctx.sampleRate);
+			var q = [];
+			sp.onaudioprocess = function(ev) {
+				if (self.mode !== 'talking' || ws !== self.ws || ws.readyState !== 1) return;
+				var samples = down(ev.inputBuffer.getChannelData(0));
+				for (var i = 0; i < samples.length; i++) q.push(samples[i]);
+				while (q.length >= 160) {
+					var out = new Uint8Array(160);
+					for (var j = 0; j < 160; j++) out[j] = encUlaw(q.shift());
+					if (ws.bufferedAmount < 8000) ws.send(out.buffer);
+				}
+			};
+			src.connect(sp);
+			sp.connect(ctx.destination);
+			self.procNode = sp;
+
+			self.safetyTimer = setTimeout(function() { self.stop(false); }, 300000);
+		});
+	}).catch(function(err) {
+		self.stop(true);
+		self.onState('error', 'Mic permission denied: ' + (err && err.message ? err.message : 'blocked'));
+	});
+};
+
+CameraAudioBackchannel.prototype.toggleAlarm = function() {
+	var self = this;
+	if (self.mode === 'alarm' || self.mode === 'connecting_alarm') {
+		self.stop(false);
+		return;
+	}
+	self.stop(true);
+	self.mode = 'connecting_alarm';
+	self.onState('connecting_alarm', 'Starting alarm siren...');
+
+	self._openTalkWs('connecting_alarm', function(ws) {
+		if (self.mode !== 'connecting_alarm') return;
+		self.mode = 'alarm';
+		if (self.videoEl) {
+			self.prevMuted = !!self.videoEl.muted;
+			self.videoEl.muted = true;
+		}
+		self.onState('alarm', 'ALARM SIREN ACTIVE');
+
+		// Synthesize loud 8kHz G.711 u-law sweeping dual-tone security siren (750Hz <-> 1500Hz + harmonic punch)
+		var sampleIdx = 0;
+		var phase = 0;
+		var phase2 = 0;
+		self.alarmTimer = setInterval(function() {
+			if (self.mode !== 'alarm' || ws !== self.ws || ws.readyState !== 1) return;
+			if (ws.bufferedAmount > 8000) return;
+			var out = new Uint8Array(160);
+			for (var i = 0; i < 160; i++) {
+				var t = (sampleIdx++) / 8000;
+				// Fast 0.7s security siren sweep between 780 Hz and 1560 Hz
+				var sweep = 0.5 - 0.5 * Math.cos(2 * Math.PI * (t / 0.7));
+				var freq = 780 + 780 * sweep;
+				phase += (2 * Math.PI * freq) / 8000;
+				phase2 += (2 * Math.PI * freq * 2) / 8000;
+				var sig = 0.72 * Math.sin(phase) + 0.22 * Math.sin(phase2);
+				out[i] = encUlaw(sig);
+			}
+			ws.send(out.buffer);
+		}, 20);
+
+		// Safety auto-stop after 20 seconds so alarm never gets stuck on indefinitely
+		self.safetyTimer = setTimeout(function() { self.stop(false); }, 20000);
+	});
+};
+/* AUDIO_BACKCHANNEL_HELPERS_END */
+
+function grabCanvasSnapshot(videoEl, camName) {
+	try {
+		if (!videoEl || !videoEl.videoWidth) { alert('Wait for a video frame to load first.'); return; }
+		var c = document.createElement('canvas');
+		c.width = videoEl.videoWidth;
+		c.height = videoEl.videoHeight;
+		c.getContext('2d').drawImage(videoEl, 0, 0, c.width, c.height);
+		var a = document.createElement('a');
+		a.href = c.toDataURL('image/png');
+		a.download = (camName || 'camera') + '_' + new Date().toISOString().replace(/[:.]/g, '-') + '.png';
+		a.click();
+	} catch (e) {
+		alert('Snapshot error: ' + e.message);
+	}
+}
+
+return view.extend({
+	activeSessions: [],
+	activeAudio: [],
+	_onResize: null,
+	_onKeyDown: null,
+	_clockTimer: null,
+
+	load: function() {
+		apple.injectCss();
+		return Promise.all([callStatus(), callGetTimeline('', '')]);
+	},
+
+	stopAllStreams: function() {
+		this.activeSessions.forEach(function(s) { try { s.stop(); } catch (e) {} });
+		this.activeSessions = [];
+		this.activeAudio.forEach(function(a) { try { a.stop(true); } catch (e) {} });
+		this.activeAudio = [];
+		if (this._onResize) { window.removeEventListener('resize', this._onResize); this._onResize = null; }
+		if (this._onKeyDown) { window.removeEventListener('keydown', this._onKeyDown); this._onKeyDown = null; }
+		if (this._clockTimer) { clearInterval(this._clockTimer); this._clockTimer = null; }
+	},
+
+	render: function(data) {
+		apple.injectCss();
+		var self = this;
+		var st = data[0] || {};
+		var tlInit = data[1] || {};
+		var host = window.location.hostname;
+		var isHttps = (window.location.protocol === 'https:');
+		var ports = st.ports || tlInit.ports || { rtsp: '554', webrtc: '8889', hls: '8888', playback: '9996' };
+		var webrtcBase = isHttps ? (window.location.origin + '/mtx-webrtc') : ('http://' + host + ':' + ports.webrtc);
+		var playbackBase = isHttps ? (window.location.origin + '/mtx-playback') : ('http://' + host + ':' + ports.playback);
+
+
+		// Merge configured cameras + archived recording folders + live MediaMTX paths
+		var allCams = (tlInit.cameras || []).slice();
+		var knownNames = {};
+		allCams.forEach(function(c) { knownNames[c.name] = true; });
+		(st.paths || []).forEach(function(p) {
+			if (p.name && !knownNames[p.name]) {
+				knownNames[p.name] = true;
+				allCams.push({
+					section: p.managed_info ? p.managed_info.section : p.name,
+					name: p.name,
+					record: !!p.record,
+					managed: !!(p.managed_info && p.managed_info.managed),
+					webui_locked: !!(p.managed_info && p.managed_info.webui_locked)
+				});
+			}
+		});
+
+		// Primary cameras (hide *_sub from multi-cam wall; keep sub stream toggleable per camera!)
+		var subMap = {};
+		var subObjMap = {};
+		allCams.forEach(function(c) {
+			if (/_sub$/.test(c.name)) { var bn = c.name.replace(/_sub$/, ''); subMap[bn] = c.name; subObjMap[bn] = c; }
+		});
+		var wallCams = allCams.filter(function(c) {
+			return !(/_sub$/.test(c.name) && knownNames[c.name.replace(/_sub$/, '')]);
+		});
+
+		var state = {
+			mode: 'wall',                // 'wall' | 'timeline'
+			cols: 'auto',                // 'auto' | '1' | '2' | '3'
+			selectedCam: wallCams.length > 0 ? wallCams[0].name : '',
+			selectedDate: todayLocalStr(),
+			zoomHours: 24,               // 24 | 6 | 1 | 0.25
+			viewStartSec: 0,             // start of visible timeline window in seconds (0..86400)
+			playheadSec: null,           // local seconds-of-day on selectedDate or null = LIVE
+			isLive: true,
+			speed: 1,
+			showPtz: false,
+			spans: [],                   // [{ startSec, endSec, startIso, dur, tier }]
+			hddSpans: [],                // [{ startSec, endSec }] for purple HDD overlay
+			files: [],
+			availDates: []
+		};
+
+		var contentHost = E('div', {});
+		var modeWallBtn, modeTlBtn, colsSeg;
+
+		// Mixed-Content Smart Banner if opened via HTTPS
+		var httpsBanner = '';
+		if (false && isHttps) {
+			var httpHref = 'http://' + window.location.host + window.location.pathname + window.location.search;
+			httpsBanner = E('div', { 'class': 'nvr-banner-orange', 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px' }, [
+				E('div', { 'style': 'font-size:13px' }, [
+					E('strong', {}, _('HTTPS Mixed-Content Notice: ')),
+					_('Browsers block HTTP WebRTC (:8889) & Playback (:9996) inside an HTTPS page. Switch to HTTP on your local Home LAN for instant live video & 24h scrubbing.')
+				]),
+				E('a', { 'class': 'nvr-btn nvr-btn-primary nvr-btn-sm', 'href': httpHref }, _('Switch to HTTP Live View ↗'))
+			]);
+		}
+
+		function findCamObj(name) {
+			for (var i = 0; i < allCams.length; i++) if (allCams[i].name === name) return allCams[i];
+			return null;
+		}
+
+		// ============================================================
+		// MODE A: SCRYPTED MULTI-CAMERA LIVE WALL
+		// ============================================================
+		function renderLiveWall() {
+			self.stopAllStreams();
+			if (colsSeg) colsSeg.style.display = 'inline-flex';
+
+			if (wallCams.length === 0) {
+				dom.content(contentHost, E('div', { 'class': 'nvr-card nvr-empty', 'style': 'padding:52px 20px' }, [
+					E('strong', { 'style': 'font-size:18px;margin-bottom:8px' }, _('No Cameras Configured Yet')),
+					E('p', { 'style': 'max-width:500px;margin:0 auto 18px auto;color:var(--nvr-muted)' },
+						_('Go to "Camera Network & Setup" to plug in an Ethernet ONVIF camera or pair a Wi-Fi camera via QR code. Once adopted, your Scrypted-style live multi-camera wall and 24-hour scrubbing timeline appear right here!')),
+					E('a', { 'class': 'nvr-btn nvr-btn-primary', 'href': L.url('admin/cctv_nvr/camnet') }, _('Open Camera Network & Setup'))
+				]));
+				return;
+			}
+
+			var cls = 'nvr-wall' + (state.cols !== 'auto' ? (' cols-' + state.cols) : '');
+			var tiles = wallCams.map(function(cam) {
+				var useSub = !!subMap[cam.name];
+				var activeStream = useSub ? subMap[cam.name] : cam.name;
+				var videoEl = E('video', { 'autoplay': 'autoplay', 'muted': 'muted', 'playsinline': 'playsinline' });
+				var dotEl = E('span', { 'class': 'nvr-live-dot warn' });
+				var stTxt = E('span', {}, 'Connecting');
+				var qualBtn = subMap[cam.name] ? E('button', { 'type': 'button', 'class': 'nvr-icon-btn' }, useSub ? 'SD' : 'HD') : null;
+				var muteBtn = E('button', { 'type': 'button', 'class': 'nvr-icon-btn' }, '🔇');
+				var tileEl;
+				var session = null;
+
+				function startTileStream(streamName) {
+					if (session) { session.stop(); }
+					var whepUrl = webrtcBase + '/' + encodeURIComponent(streamName) + '/whep';
+					session = new WhepSession(videoEl, whepUrl, function(stCode, msg) {
+						dotEl.className = 'nvr-live-dot ' + (stCode === 'live' ? 'ok' : (stCode === 'connecting' ? 'warn' : ''));
+						stTxt.textContent = stCode === 'live' ? 'LIVE' : msg;
+					});
+					self.activeSessions.push(session);
+				}
+
+				if (qualBtn) {
+					qualBtn.addEventListener('click', function(ev) {
+						ev.stopPropagation();
+						useSub = !useSub;
+						activeStream = useSub ? subMap[cam.name] : cam.name;
+						qualBtn.textContent = useSub ? 'SD' : 'HD';
+						startTileStream(activeStream);
+					});
+				}
+				muteBtn.addEventListener('click', function(ev) {
+					ev.stopPropagation();
+					videoEl.muted = !videoEl.muted;
+					muteBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+				});
+
+				var tlBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'click': function(ev) {
+						ev.stopPropagation();
+						state.selectedCam = cam.name;
+						switchMode('timeline');
+					}
+				}, _('Timeline ⏪'));
+
+				var snapBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'click': function(ev) { ev.stopPropagation(); grabCanvasSnapshot(videoEl, cam.name); }
+				}, '📷');
+
+				var fsBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'click': function(ev) {
+						ev.stopPropagation();
+						if (tileEl.requestFullscreen) tileEl.requestFullscreen();
+						else if (videoEl.webkitEnterFullscreen) videoEl.webkitEnterFullscreen();
+					}
+				}, '⛶');
+
+				var tileToast = E('div', { 'class': 'nvr-tile-toast' });
+				tileToast.addEventListener('click', function(ev) { ev.stopPropagation(); });
+				var toastTimer = null;
+				function showTileMsg(msg, needHttps) {
+					if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+					if (!msg) { tileToast.style.display = 'none'; return; }
+					if (needHttps) {
+						var httpsUrl = 'https://' + window.location.host + window.location.pathname + window.location.search;
+						dom.content(tileToast, [
+							E('span', {}, msg),
+							E('a', { 'href': httpsUrl }, _('Switch to HTTPS ↗'))
+						]);
+					} else {
+						dom.content(tileToast, E('span', {}, msg));
+					}
+					tileToast.style.display = 'block';
+					if (!needHttps) toastTimer = setTimeout(function() { tileToast.style.display = 'none'; }, 4000);
+				}
+
+				var ptzPadEl = '';
+				var ptzBtn = '';
+				var micBtn = '';
+				var alarmBtn = '';
+				if (cam.managed && cam.section) {
+					var ptzOpen = false;
+					ptzPadEl = buildPtzPadEl(cam.section, true);
+					ptzBtn = E('button', {
+						'type': 'button', 'class': 'nvr-icon-btn', 'title': 'Toggle PTZ Control Pad',
+						'click': function(ev) {
+							ev.stopPropagation();
+							ptzOpen = !ptzOpen;
+							ptzPadEl.style.display = ptzOpen ? 'grid' : 'none';
+							ptzBtn.classList.toggle('is-active', ptzOpen);
+							tileEl.classList.toggle('touch-show', ptzOpen);
+						}
+					}, '🕹️ PTZ');
+
+					var audioCtrl = new CameraAudioBackchannel(cam.section, videoEl, function(ast, msg) {
+						micBtn.classList.toggle('is-talking', ast === 'talking' || ast === 'connecting_talk');
+						micBtn.textContent = (ast === 'talking') ? '🔴 Talking' : (ast === 'connecting_talk' ? '🎤 ...' : '🎤 Mic');
+						alarmBtn.classList.toggle('is-alarm', ast === 'alarm' || ast === 'connecting_alarm');
+						alarmBtn.textContent = (ast === 'alarm') ? '🚨 Stop' : (ast === 'connecting_alarm' ? '🚨 ...' : '🚨 Alarm');
+						if (ast === 'need_https') showTileMsg(msg, true);
+						else if (ast === 'error') showTileMsg(msg, false);
+						else if (ast === 'talking' || ast === 'alarm') showTileMsg(msg, false);
+						else showTileMsg('', false);
+					});
+					self.activeAudio.push(audioCtrl);
+
+					micBtn = E('button', {
+						'type': 'button', 'class': 'nvr-icon-btn', 'title': '2-Way Talk Microphone',
+						'click': function(ev) { ev.stopPropagation(); audioCtrl.toggleTalk(); }
+					}, '🎤 Mic');
+
+					alarmBtn = E('button', {
+						'type': 'button', 'class': 'nvr-icon-btn', 'title': 'Play / Stop Loud Alarm Siren on Camera Speaker',
+						'click': function(ev) { ev.stopPropagation(); audioCtrl.toggleAlarm(); }
+					}, '🚨 Alarm');
+				}
+
+				tileEl = E('div', { 'class': 'nvr-cam-tile' }, [
+					videoEl,
+					tileToast,
+					ptzPadEl,
+					E('div', { 'class': 'nvr-tile-hud-top' }, [
+						E('div', { 'class': 'nvr-glass-chip' }, [dotEl, E('span', {}, cam.name), E('span', { 'style': 'opacity:0.72;font-weight:500' }, stTxt)]),
+						E('div', { 'style': 'display:flex;gap:6px' }, [
+							(cam.record || (subObjMap[cam.name] && subObjMap[cam.name].record)) ? E('span', { 'class': 'nvr-glass-chip', 'style': 'color:#ff453a' }, '● REC') : '',
+							qualBtn || ''
+						])
+					]),
+					E('div', { 'class': 'nvr-tile-hud-bot' }, [
+						E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [muteBtn, ptzBtn, micBtn, alarmBtn, snapBtn]),
+						E('div', { 'style': 'display:flex;gap:6px' }, [tlBtn, fsBtn])
+					])
+				]);
+
+				// Click anywhere on tile -> open Scrypted Focus + 24h Timeline Player!
+				tileEl.addEventListener('click', function() {
+					state.selectedCam = cam.name;
+					switchMode('timeline');
+				});
+
+				startTileStream(activeStream);
+				return tileEl;
+			});
+
+			dom.content(contentHost, E('div', { 'class': cls }, tiles));
+		}
+
+		// ============================================================
+		// MODE B: SCRYPTED FOCUS + 24-HOUR SCRUBBABLE TIMELINE STUDIO
+		// ============================================================
+		function renderTimelineStudio() {
+			self.stopAllStreams();
+			if (colsSeg) colsSeg.style.display = 'none';
+			if (!state.selectedCam && wallCams.length > 0) state.selectedCam = wallCams[0].name;
+
+			if (!state.selectedCam) {
+				renderLiveWall();
+				return;
+			}
+
+			var camObj = findCamObj(state.selectedCam) || { name: state.selectedCam };
+			var subObj = subObjMap[state.selectedCam] || null;
+			var recPath = (subObj && subObj.record && !camObj.record) ? subObj.name : state.selectedCam;
+			var recSwitchSeg = '';
+			if (subObj) {
+				var hdRecBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn' + (recPath === state.selectedCam ? ' active' : '') }, 'HD Rec');
+				var sdRecBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn' + (recPath === subObj.name ? ' active' : '') }, 'SD Rec');
+				hdRecBtn.addEventListener('click', function() {
+					recPath = state.selectedCam;
+					hdRecBtn.classList.add('active'); sdRecBtn.classList.remove('active');
+					loadTimelineData();
+				});
+				sdRecBtn.addEventListener('click', function() {
+					recPath = subObj.name;
+					sdRecBtn.classList.add('active'); hdRecBtn.classList.remove('active');
+					loadTimelineData();
+				});
+				recSwitchSeg = E('div', { 'class': 'nvr-segmented' }, [hdRecBtn, sdRecBtn]);
+			}
+			var stageVideo = E('video', { 'autoplay': 'autoplay', 'muted': 'muted', 'playsinline': 'playsinline', 'controls': 'controls' });
+			var hudDot = E('span', { 'class': 'nvr-live-dot warn' });
+			var hudText = E('span', {}, 'LIVE');
+			var liveNowBtn = E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-danger is-live nvr-btn-sm' }, _('● LIVE'));
+			var dateInput = E('input', { 'type': 'date', 'class': 'nvr-input', 'value': state.selectedDate, 'style': 'padding:4px 10px;min-height:30px' });
+			var camSelect = E('select', { 'class': 'nvr-select', 'style': 'min-height:30px;padding:4px 10px' },
+				wallCams.map(function(c) {
+					return E('option', { 'value': c.name, 'selected': c.name === state.selectedCam ? 'selected' : null }, c.name);
+				})
+			);
+			var datePillsWrap = E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' });
+			var clipListEl = E('div', { 'class': 'nvr-clip-list' }, E('div', { 'class': 'nvr-empty' }, _('Loading timeline...')));
+			var tlCanvas = E('canvas', { 'class': 'nvr-tl-canvas' });
+			var tlTooltip = E('div', { 'class': 'nvr-tl-tooltip' }, '00:00:00');
+			var tlTrack = E('div', { 'class': 'nvr-tl-track-outer' }, [tlCanvas, tlTooltip]);
+			var ptzOverlayEl = E('div', { 'class': 'nvr-ptz-overlay', 'style': 'display:none' });
+			var stageWrap;
+			var whep = null;
+			var activePlaybackStartSec = 0;
+			var activePlaybackDur = 600;
+			var zoomBtns = [];
+			var zoomSteps = [24, 6, 1, 0.25];
+
+			function updateZoomActiveUI() {
+				zoomBtns.forEach(function(zb) {
+					zb.el.classList.toggle('active', zb.h === state.zoomHours);
+				});
+			}
+
+			function startStageLive() {
+				state.isLive = true;
+				state.playheadSec = null;
+				liveNowBtn.classList.add('is-live');
+				liveNowBtn.textContent = _('● LIVE');
+				if (whep) { whep.stop(); whep = null; }
+				stageVideo.removeAttribute('src');
+				stageVideo.load();
+				var whepUrl = webrtcBase + '/' + encodeURIComponent(state.selectedCam) + '/whep';
+				whep = new WhepSession(stageVideo, whepUrl, function(sc, msg) {
+					hudDot.className = 'nvr-live-dot ' + (sc === 'live' ? 'ok' : (sc === 'connecting' ? 'warn' : ''));
+					hudText.textContent = sc === 'live' ? (state.selectedCam + ' · LIVE (WebRTC)') : (state.selectedCam + ' · ' + msg);
+				});
+				self.activeSessions.push(whep);
+				drawTimeline();
+			}
+
+			function playAtSeconds(secOfDay, durationSec) {
+				var sec = Math.max(0, Math.min(86395, Math.floor(secOfDay)));
+				var dur = durationSec || 600;
+				state.isLive = false;
+				state.playheadSec = sec;
+				activePlaybackStartSec = sec;
+				activePlaybackDur = dur;
+				liveNowBtn.classList.remove('is-live');
+				liveNowBtn.textContent = _('● Go Live');
+				if (whep) { whep.stop(); whep = null; }
+				stageVideo.srcObject = null;
+
+				var targetMs = localDayStartMs(state.selectedDate) + (sec * 1000);
+				var iso = new Date(targetMs).toISOString();
+				var pbUrl = playbackBase + '/get?path=' +
+					encodeURIComponent(recPath) + '&start=' + encodeURIComponent(iso) + '&duration=' + dur;
+
+				hudDot.className = 'nvr-live-dot pb';
+				hudText.textContent = state.selectedCam + ' · ⏪ ' + state.selectedDate + ' ' + fmtHMS(sec) + ' (' + state.speed + 'x)';
+
+				stageVideo.src = pbUrl;
+				stageVideo.playbackRate = state.speed;
+				stageVideo.play().catch(function() {});
+				drawTimeline();
+			}
+
+			stageVideo.addEventListener('timeupdate', function() {
+				if (!state.isLive && !isNaN(stageVideo.currentTime)) {
+					state.playheadSec = Math.min(86399, activePlaybackStartSec + stageVideo.currentTime);
+					hudDot.className = 'nvr-live-dot pb';
+					hudText.textContent = state.selectedCam + ' · ⏪ ' + state.selectedDate + ' ' + fmtHMS(state.playheadSec) + ' (' + state.speed + 'x)';
+					drawTimeline();
+				}
+			});
+
+			// Continuous seamless playback across 10-minute fMP4 chunks
+			stageVideo.addEventListener('ended', function() {
+				if (state.isLive) return;
+				var nextSec = activePlaybackStartSec + activePlaybackDur;
+				if (nextSec < 86390) {
+					var hasMore = state.spans.some(function(sp) { return sp.endSec > nextSec + 2 && sp.startSec <= nextSec + 60; });
+					if (hasMore) playAtSeconds(nextSec, 600);
+				}
+			});
+
+			stageVideo.addEventListener('error', function() {
+				if (!state.isLive) {
+					hudDot.className = 'nvr-live-dot';
+					hudText.textContent = _('No footage at ') + fmtHMS(state.playheadSec || 0) + _(' — click a blue bar on the timeline');
+				}
+			});
+
+			// Floating PTZ Glass Overlay for cctv-sd managed cameras
+			if (camObj.managed && camObj.section) {
+				function ptzBtn(lbl, act, isHold) {
+					var b = E('button', { 'type': 'button' }, lbl);
+					if (isHold) {
+						b.addEventListener('pointerdown', function(ev) { ev.preventDefault(); callSdPtz(camObj.section, act, 0.6); });
+						b.addEventListener('pointerup', function() { callSdPtz(camObj.section, 'stop', 0.6); });
+						b.addEventListener('pointercancel', function() { callSdPtz(camObj.section, 'stop', 0.6); });
+					} else {
+						b.addEventListener('click', function() { callSdPtz(camObj.section, act, 0.6); });
+					}
+					return b;
+				}
+				dom.content(ptzOverlayEl, [
+					E('span'), ptzBtn('▲', 'up', true), E('span'),
+					ptzBtn('◀', 'left', true), ptzBtn('⌂', 'home', false), ptzBtn('▶', 'right', true),
+					E('span'), ptzBtn('▼', 'down', true), ptzBtn('■', 'stop', false)
+				]);
+			}
+
+			// Draw 24-hour interactive timeline canvas (Local Time + Blue SSD / Purple HDD + Red Playhead!)
+			function drawTimeline() {
+				var rect = tlTrack.getBoundingClientRect();
+				var w = Math.max(300, Math.floor(rect.width || 600));
+				var h = Math.max(66, Math.floor(rect.height || 74));
+				if (tlCanvas.width !== w || tlCanvas.height !== h) {
+					tlCanvas.width = w;
+					tlCanvas.height = h;
+				}
+				var ctx = tlCanvas.getContext('2d');
+				ctx.clearRect(0, 0, w, h);
+
+				var winDur = state.zoomHours * 3600;
+				var winStart = Math.max(0, Math.min(86400 - winDur, state.viewStartSec));
+				state.viewStartSec = winStart;
+				var winEnd = winStart + winDur;
+
+				// 1. Background grid & local time labels
+				var stepSec = (state.zoomHours >= 24) ? 7200 : (state.zoomHours >= 6 ? 1800 : (state.zoomHours >= 1 ? 300 : 60));
+				ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+				ctx.fillStyle = '#9a9da8';
+				ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+				ctx.lineWidth = 1;
+				var firstTick = Math.ceil(winStart / stepSec) * stepSec;
+				for (var t = firstTick; t <= winEnd; t += stepSec) {
+					var x = ((t - winStart) / winDur) * w;
+					ctx.beginPath();
+					ctx.moveTo(x, 0);
+					ctx.lineTo(x, h);
+					ctx.stroke();
+					var lbl = fmtHMS(t).substring(0, 5);
+					ctx.fillText(lbl, Math.min(w - 36, Math.max(3, x + 3)), 14);
+				}
+
+				// Subtle track baseline
+				ctx.fillStyle = 'rgba(255,255,255,0.04)';
+				ctx.fillRect(0, 24, w, h - 34);
+
+				// 2. Recorded spans (Apple Blue = SSD Hot Cache / Active Pool)
+				state.spans.forEach(function(sp) {
+					if (sp.endSec <= winStart || sp.startSec >= winEnd) return;
+					var x1 = Math.max(0, ((sp.startSec - winStart) / winDur) * w);
+					var x2 = Math.min(w, ((sp.endSec - winStart) / winDur) * w);
+					var bw = Math.max(2.5, x2 - x1);
+					ctx.fillStyle = (sp.tier === 'hdd') ? '#7d67ff' : '#0a84ff';
+					ctx.fillRect(x1, 24, bw, h - 34);
+				});
+
+				// 2b. Overlay HDD-tiered file spans in Indigo/Purple so user sees hot SSD vs sleeping HDD archive
+				state.hddSpans.forEach(function(hs) {
+					if (hs.endSec <= winStart || hs.startSec >= winEnd) return;
+					var x1 = Math.max(0, ((hs.startSec - winStart) / winDur) * w);
+					var x2 = Math.min(w, ((hs.endSec - winStart) / winDur) * w);
+					ctx.fillStyle = '#7d67ff';
+					ctx.fillRect(x1, 24, Math.max(2.5, x2 - x1), h - 34);
+				});
+
+				// 3. Red Playhead Needle (playback position, or current local time if viewing Today Live)
+				var needleSec = state.playheadSec;
+				if (state.isLive && state.selectedDate === todayLocalStr()) {
+					needleSec = localNowSecOfDay();
+				}
+				if (needleSec !== null && needleSec >= winStart && needleSec <= winEnd) {
+					var nx = ((needleSec - winStart) / winDur) * w;
+					ctx.strokeStyle = '#ff453a';
+					ctx.lineWidth = 2;
+					ctx.beginPath();
+					ctx.moveTo(nx, 0);
+					ctx.lineTo(nx, h);
+					ctx.stroke();
+					ctx.fillStyle = '#ff453a';
+					ctx.beginPath();
+					ctx.arc(nx, 22, 4.5, 0, Math.PI * 2);
+					ctx.fill();
+				}
+			}
+
+			function secFromClientX(clientX) {
+				var rect = tlTrack.getBoundingClientRect();
+				var ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+				return state.viewStartSec + ratio * (state.zoomHours * 3600);
+			}
+
+			// Scrubbing interactions (hover tooltip + click/drag seek + mouse wheel zoom!)
+			var dragging = false;
+			tlTrack.addEventListener('pointermove', function(ev) {
+				var sec = secFromClientX(ev.clientX);
+				var rect = tlTrack.getBoundingClientRect();
+				tlTooltip.style.display = 'block';
+				tlTooltip.style.left = Math.max(36, Math.min(rect.width - 36, ev.clientX - rect.left)) + 'px';
+				tlTooltip.textContent = fmtHMS(sec);
+				if (dragging) {
+					state.playheadSec = sec;
+					drawTimeline();
+				}
+			});
+			tlTrack.addEventListener('pointerleave', function() { tlTooltip.style.display = 'none'; });
+			tlTrack.addEventListener('pointerdown', function(ev) {
+				dragging = true;
+				if (tlTrack.setPointerCapture) tlTrack.setPointerCapture(ev.pointerId);
+				state.playheadSec = secFromClientX(ev.clientX);
+				drawTimeline();
+			});
+			tlTrack.addEventListener('pointerup', function(ev) {
+				if (!dragging) return;
+				dragging = false;
+				playAtSeconds(secFromClientX(ev.clientX), 600);
+			});
+			tlTrack.addEventListener('wheel', function(ev) {
+				ev.preventDefault();
+				var curIdx = zoomSteps.indexOf(state.zoomHours);
+				if (curIdx < 0) curIdx = 0;
+				var nextIdx = (ev.deltaY < 0) ? Math.min(zoomSteps.length - 1, curIdx + 1) : Math.max(0, curIdx - 1);
+				if (nextIdx === curIdx) return;
+				var anchorSec = secFromClientX(ev.clientX);
+				var rect = tlTrack.getBoundingClientRect();
+				var ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+				state.zoomHours = zoomSteps[nextIdx];
+				var newDur = state.zoomHours * 3600;
+				state.viewStartSec = Math.max(0, Math.min(86400 - newDur, anchorSec - ratio * newDur));
+				updateZoomActiveUI();
+				drawTimeline();
+			}, { passive: false });
+
+			// Load timeline segments for selectedCam + selectedDate
+			function loadTimelineData() {
+				dom.content(clipListEl, E('div', { 'class': 'nvr-empty' }, _('Loading recorded timeline...')));
+				callGetTimeline(recPath, '').then(function(r) {
+					var res = r || {};
+					var allFiles = res.files || [];
+
+					// Build local-date index from both spans & files
+					var dateSet = {};
+					dateSet[todayLocalStr()] = true;
+					(res.spans || []).forEach(function(sp) {
+						var ms = Date.parse(sp.start);
+						if (!isNaN(ms)) dateSet[localDateStrFromMs(ms)] = true;
+					});
+					allFiles.forEach(function(f) {
+						var ms = f.start_iso ? Date.parse(f.start_iso) : (f.mtime ? f.mtime * 1000 : NaN);
+						if (!isNaN(ms)) dateSet[localDateStrFromMs(ms)] = true;
+					});
+					var pillDates = Object.keys(dateSet).sort(function(a, b) { return a < b ? 1 : -1; }).slice(0, 7);
+					state.availDates = pillDates;
+
+					dom.content(datePillsWrap, pillDates.map(function(dt) {
+						return E('button', {
+							'type': 'button',
+							'class': 'nvr-btn nvr-btn-sm' + (dt === state.selectedDate ? ' nvr-btn-primary' : ''),
+							'click': function() {
+								state.selectedDate = dt;
+								dateInput.value = dt;
+								loadTimelineData();
+							}
+						}, dt === todayLocalStr() ? _('Today') : dt.substring(5));
+					}));
+
+					// Filter spans & files to selected local calendar day
+					var dayStartMs = localDayStartMs(state.selectedDate);
+					var dayEndMs = dayStartMs + 86400000;
+					var parsedSpans = [];
+					var hddSpans = [];
+					var dayFiles = [];
+
+					(res.spans || []).forEach(function(sp) {
+						var sMs = Date.parse(sp.start);
+						var dur = sp.duration || 600;
+						var eMs = sMs + (dur * 1000);
+						if (isNaN(sMs) || eMs <= dayStartMs || sMs >= dayEndMs) return;
+						parsedSpans.push({
+							startSec: Math.max(0, (sMs - dayStartMs) / 1000),
+							endSec: Math.min(86400, (eMs - dayStartMs) / 1000),
+							startIso: sp.start,
+							dur: dur,
+							tier: 'ssd'
+						});
+					});
+
+					allFiles.forEach(function(f) {
+						var sMs = f.start_iso ? Date.parse(f.start_iso) : (f.mtime ? f.mtime * 1000 : NaN);
+						if (isNaN(sMs) || sMs < dayStartMs || sMs >= dayEndMs) return;
+						var sec = (sMs - dayStartMs) / 1000;
+						var item = {
+							name: f.name,
+							tier: f.tier || 'ssd',
+							start_iso: f.start_iso || new Date(sMs).toISOString(),
+							startSec: sec,
+							size: f.size || 0
+						};
+						dayFiles.push(item);
+						if (f.tier === 'hdd') {
+							hddSpans.push({ startSec: sec, endSec: Math.min(86400, sec + 600) });
+						}
+					});
+
+					// Fallback if MediaMTX spans list was empty
+					if (parsedSpans.length === 0 && dayFiles.length > 0) {
+						dayFiles.forEach(function(f) {
+							parsedSpans.push({
+								startSec: f.startSec,
+								endSec: Math.min(86400, f.startSec + 600),
+								startIso: f.start_iso,
+								dur: 600,
+								tier: f.tier
+							});
+						});
+					}
+
+					state.spans = parsedSpans;
+					state.hddSpans = hddSpans;
+					state.files = dayFiles;
+					drawTimeline();
+
+					// Render Right Clip Rail
+					if (dayFiles.length === 0 && parsedSpans.length === 0) {
+						dom.content(clipListEl, E('div', { 'class': 'nvr-empty', 'style': 'padding:24px 10px' }, [
+							E('strong', { 'style': 'margin-bottom:6px' }, _('No Recordings on ') + state.selectedDate),
+							E('span', { 'style': 'font-size:12px;color:var(--nvr-muted)' },
+								_('Turn on Recording for this camera under Cameras & Settings (with SSD/HDD mounted) to populate your 24-hour timeline.'))
+						]));
+					} else {
+						var clipSource = dayFiles.length > 0 ? dayFiles : parsedSpans.map(function(sp) {
+							return { name: sp.startIso, start_iso: sp.startIso, startSec: sp.startSec, tier: sp.tier, size: 0 };
+						});
+						var items = clipSource.map(function(f) {
+							var dlUrl = playbackBase + '/get?path=' +
+								encodeURIComponent(recPath) + '&start=' + encodeURIComponent(f.start_iso) + '&duration=600&format=mp4';
+
+							return E('div', {
+								'class': 'nvr-clip-item',
+								'click': function() { playAtSeconds(f.startSec, 600); }
+							}, [
+								E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:6px' }, [
+									E('strong', { 'style': 'font-family:ui-monospace,monospace;font-size:13px' }, fmtHMS(f.startSec)),
+									E('span', { 'class': f.tier === 'hdd' ? 'nvr-pill nvr-pill-purple' : 'nvr-pill nvr-pill-blue' },
+										(f.tier || 'pool').toUpperCase())
+								]),
+								E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11.5px;color:var(--nvr-muted)' }, [
+									E('span', {}, f.size ? apple.fmtBytes(f.size) : _('Recorded span')),
+									E('a', {
+										'href': dlUrl, 'target': '_blank', 'download': '',
+										'style': 'color:#0a84ff;font-weight:600;text-decoration:none',
+										'click': function(ev) { ev.stopPropagation(); }
+									}, _('Download MP4 ↓'))
+								])
+							]);
+						});
+						dom.content(clipListEl, items);
+					}
+				});
+			}
+
+			// Speed pills
+			var speedBtns = [];
+			var speedSeg = E('div', { 'class': 'nvr-segmented' }, [0.5, 1, 2, 4, 8].map(function(sp) {
+				var b = E('button', {
+					'type': 'button',
+					'class': 'nvr-seg-btn' + (sp === state.speed ? ' active' : ''),
+					'click': function() {
+						state.speed = sp;
+						speedBtns.forEach(function(x) { x.classList.toggle('active', x === b); });
+						if (!state.isLive) stageVideo.playbackRate = sp;
+					}
+				}, sp + 'x');
+				speedBtns.push(b);
+				return b;
+			}));
+
+			// Zoom pills (24h / 6h / 1h / 15m)
+			var zoomSeg = E('div', { 'class': 'nvr-segmented' }, [
+				{ h: 24, l: '24h' }, { h: 6, l: '6h' }, { h: 1, l: '1h' }, { h: 0.25, l: '15m' }
+			].map(function(z) {
+				var b = E('button', {
+					'type': 'button',
+					'class': 'nvr-seg-btn' + (z.h === state.zoomHours ? ' active' : ''),
+					'click': function() {
+						state.zoomHours = z.h;
+						var anchor = (state.playheadSec !== null) ? state.playheadSec : localNowSecOfDay();
+						state.viewStartSec = Math.max(0, Math.min(86400 - z.h * 3600, anchor - (z.h * 1800)));
+						updateZoomActiveUI();
+						drawTimeline();
+					}
+				}, z.l);
+				zoomBtns.push({ h: z.h, el: b });
+				return b;
+			}));
+
+			camSelect.addEventListener('change', function() {
+				state.selectedCam = camSelect.value;
+				renderTimelineStudio();
+			});
+			dateInput.addEventListener('change', function() {
+				if (dateInput.value) {
+					state.selectedDate = dateInput.value;
+					loadTimelineData();
+				}
+			});
+			liveNowBtn.addEventListener('click', startStageLive);
+
+			var stageToast = E('div', { 'class': 'nvr-tile-toast' });
+			var stageToastTimer = null;
+			function showStageMsg(msg, needHttps) {
+				if (stageToastTimer) { clearTimeout(stageToastTimer); stageToastTimer = null; }
+				if (!msg) { stageToast.style.display = 'none'; return; }
+				if (needHttps) {
+					var httpsUrl = 'https://' + window.location.host + window.location.pathname + window.location.search;
+					dom.content(stageToast, [E('span', {}, msg), E('a', { 'href': httpsUrl }, _('Switch to HTTPS ↗'))]);
+				} else {
+					dom.content(stageToast, E('span', {}, msg));
+				}
+				stageToast.style.display = 'block';
+				if (!needHttps) stageToastTimer = setTimeout(function() { stageToast.style.display = 'none'; }, 4000);
+			}
+
+			var ptzToggleBtn = '';
+			var stageMicBtn = '';
+			var stageAlarmBtn = '';
+			if (camObj.managed && camObj.section) {
+				ptzToggleBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'click': function() {
+						state.showPtz = !state.showPtz;
+						ptzOverlayEl.style.display = state.showPtz ? 'grid' : 'none';
+						ptzToggleBtn.classList.toggle('is-active', state.showPtz);
+					}
+				}, '🕹️ PTZ');
+
+				var stageAudio = new CameraAudioBackchannel(camObj.section, stageVideo, function(ast, msg) {
+					stageMicBtn.classList.toggle('is-talking', ast === 'talking' || ast === 'connecting_talk');
+					stageMicBtn.textContent = (ast === 'talking') ? '🔴 Talking' : (ast === 'connecting_talk' ? '🎤 ...' : '🎤 Mic');
+					stageAlarmBtn.classList.toggle('is-alarm', ast === 'alarm' || ast === 'connecting_alarm');
+					stageAlarmBtn.textContent = (ast === 'alarm') ? '🚨 Stop' : (ast === 'connecting_alarm' ? '🚨 ...' : '🚨 Alarm');
+					if (ast === 'need_https') showStageMsg(msg, true);
+					else if (ast === 'error') showStageMsg(msg, false);
+					else if (ast === 'talking' || ast === 'alarm') showStageMsg(msg, false);
+					else showStageMsg('', false);
+				});
+				self.activeAudio.push(stageAudio);
+
+				stageMicBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'click': function() { stageAudio.toggleTalk(); }
+				}, '🎤 Mic');
+
+				stageAlarmBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'click': function() { stageAudio.toggleAlarm(); }
+				}, '🚨 Alarm');
+			}
+
+			var stageMuteBtn = E('button', {
+				'type': 'button', 'class': 'nvr-icon-btn',
+				'click': function() {
+					stageVideo.muted = !stageVideo.muted;
+					stageMuteBtn.textContent = stageVideo.muted ? '🔇 Muted' : '🔊 Audio';
+				}
+			}, '🔇 Muted');
+
+			var nativeUrl = webrtcBase + '/' + encodeURIComponent(state.selectedCam) + '/';
+
+			stageWrap = E('div', { 'class': 'nvr-stage-wrap' }, [
+				stageVideo,
+				stageToast,
+				E('div', { 'class': 'nvr-tile-hud-top' }, [
+					E('div', { 'class': 'nvr-glass-chip' }, [hudDot, hudText]),
+					E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [
+						stageMuteBtn,
+						ptzToggleBtn,
+						stageMicBtn,
+						stageAlarmBtn,
+						E('button', { 'type': 'button', 'class': 'nvr-icon-btn', 'click': function() { grabCanvasSnapshot(stageVideo, state.selectedCam); } }, '📷 Snapshot'),
+						E('a', { 'class': 'nvr-icon-btn', 'href': nativeUrl, 'target': '_blank' }, 'WebRTC ↗'),
+						E('button', {
+							'type': 'button', 'class': 'nvr-icon-btn',
+							'click': function() {
+								if (stageWrap.requestFullscreen) stageWrap.requestFullscreen();
+								else if (stageVideo.webkitEnterFullscreen) stageVideo.webkitEnterFullscreen();
+							}
+						}, '⛶ Fullscreen')
+					])
+				]),
+				ptzOverlayEl
+			]);
+
+			dom.content(contentHost, E('div', { 'class': 'nvr-studio' }, [
+				// Left: Main Stage + 24h Scrubbable Timeline
+				E('div', {}, [
+					stageWrap,
+					E('div', { 'class': 'nvr-tl-panel' }, [
+						E('div', { 'class': 'nvr-tl-controls' }, [
+							E('div', { 'style': 'display:flex;gap:6px;align-items:center;flex-wrap:wrap' }, [
+								camSelect,
+								recSwitchSeg,
+								liveNowBtn,
+								E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() {
+									var base = (state.playheadSec !== null) ? state.playheadSec : localNowSecOfDay();
+									playAtSeconds(base - 300, 600);
+								} }, '-5m'),
+								E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() {
+									var base = (state.playheadSec !== null) ? state.playheadSec : localNowSecOfDay();
+									playAtSeconds(base - 30, 600);
+								} }, '-30s'),
+								E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() {
+									if (state.playheadSec !== null) playAtSeconds(state.playheadSec + 30, 600);
+								} }, '+30s'),
+								E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() {
+									if (state.playheadSec === null) { alert('Click a blue/purple bar on the timeline first to export a 5-minute MP4 clip.'); return; }
+									var iso = new Date(localDayStartMs(state.selectedDate) + state.playheadSec * 1000).toISOString();
+									window.open(playbackBase + '/get?path=' +
+										encodeURIComponent(recPath) + '&start=' + encodeURIComponent(iso) + '&duration=300&format=mp4', '_blank');
+								} }, _('Export 5m MP4 ↓'))
+							]),
+							E('div', { 'style': 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [
+								speedSeg, zoomSeg
+							])
+						]),
+						tlTrack,
+						E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:8px;font-size:11.5px;color:var(--nvr-muted)' }, [
+							E('span', {}, _('Click/drag to scrub · Scroll wheel to zoom · Keys: Space, ←/→ (±10s), L (Live) · Blue = SSD · Purple = HDD')),
+							E('span', {}, [
+								_('RTSP: '),
+								apple.makeCopyPill(apple.rtspProxyUrl(host, ports.rtsp, state.selectedCam))
+							])
+						])
+					])
+				]),
+
+				// Right: Scrypted Date Picker & Recorded Clip Rail
+				E('div', { 'class': 'nvr-clip-rail' }, [
+					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:8px' }, [
+						E('strong', { 'style': 'font-size:14px' }, _('Recorded Clips')),
+						dateInput
+					]),
+					datePillsWrap,
+					clipListEl
+				])
+			]));
+
+			// Listeners + Live Playhead Clock (cleaned up automatically by stopAllStreams!)
+			self._onResize = function() { drawTimeline(); };
+			self._onKeyDown = function(ev) {
+				if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'TEXTAREA')) return;
+				if (ev.code === 'Space') {
+					ev.preventDefault();
+					if (stageVideo.paused) stageVideo.play().catch(function() {});
+					else stageVideo.pause();
+				} else if (ev.key === 'ArrowLeft') {
+					ev.preventDefault();
+					var b = (state.playheadSec !== null) ? state.playheadSec : localNowSecOfDay();
+					playAtSeconds(b - 10, 600);
+				} else if (ev.key === 'ArrowRight' && state.playheadSec !== null) {
+					ev.preventDefault();
+					playAtSeconds(state.playheadSec + 10, 600);
+				} else if (ev.key === 'l' || ev.key === 'L') {
+					startStageLive();
+				}
+			};
+			window.addEventListener('resize', self._onResize);
+			window.addEventListener('keydown', self._onKeyDown);
+			self._clockTimer = setInterval(function() { if (state.isLive) drawTimeline(); }, 10000);
+
+			startStageLive();
+			loadTimelineData();
+		}
+
+		function switchMode(newMode) {
+			state.mode = newMode;
+			modeWallBtn.classList.toggle('active', newMode === 'wall');
+			modeTlBtn.classList.toggle('active', newMode === 'timeline');
+			if (newMode === 'wall') renderLiveWall();
+			else renderTimelineStudio();
+		}
+
+		// Top Mode Switcher (Live Wall | 24h Timeline)
+		modeWallBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn active', 'click': function() { switchMode('wall'); } }, _('Live Wall'));
+		modeTlBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn', 'click': function() { switchMode('timeline'); } }, _('24h Timeline'));
+
+		var colBtns = [];
+		colsSeg = E('div', { 'class': 'nvr-segmented' }, [
+			{ id: 'auto', l: 'Auto' }, { id: '1', l: '1×1' }, { id: '2', l: '2×2' }, { id: '3', l: '3×3' }
+		].map(function(g) {
+			var b = E('button', {
+				'type': 'button',
+				'class': 'nvr-seg-btn' + (g.id === 'auto' ? ' active' : ''),
+				'click': function() {
+					state.cols = g.id;
+					colBtns.forEach(function(x) { x.classList.toggle('active', x === b); });
+					renderLiveWall();
+				}
+			}, g.l);
+			colBtns.push(b);
+			return b;
+		}));
+
+		var readyMap = {};
+		(st.paths || []).forEach(function(p) { if (p && p.ready) readyMap[p.name] = true; });
+		var onlineCount = wallCams.filter(function(c) {
+			return !!(readyMap[c.name] || (subMap[c.name] && readyMap[subMap[c.name]]));
+		}).length;
+		var rootEl = E('div', { 'class': 'nvr-apple nvr-scrypted' }, [
+			E('div', { 'class': 'nvr-scrypted-bar' }, [
+				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, [
+					E('h2', { 'class': 'nvr-hero-title', 'style': 'font-size:20px !important' }, _('NVR Live & Timeline')),
+					E('span', { 'class': 'nvr-pill nvr-pill-green' }, [
+						E('span', { 'class': 'nvr-dot' }),
+						onlineCount + ' / ' + wallCams.length + ' Live'
+					])
+				]),
+				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, [
+					E('div', { 'class': 'nvr-segmented' }, [modeWallBtn, modeTlBtn]),
+					colsSeg,
+					E('button', {
+						'type': 'button', 'class': 'nvr-btn nvr-btn-sm',
+						'click': function() {
+							if (rootEl.requestFullscreen) rootEl.requestFullscreen();
+						}
+					}, _('⛶ Fullscreen'))
+				])
+			]),
+			httpsBanner,
+			contentHost
+		]);
+
+		window.addEventListener('beforeunload', function() { self.stopAllStreams(); });
+
+		renderLiveWall();
+		return rootEl;
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});

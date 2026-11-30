@@ -1,0 +1,28 @@
+diff --git a/target/linux/ipq806x/config-6.12 b/target/linux/ipq806x/config-6.12
+index 954e5b0..7a7d32f 100644
+--- a/target/linux/ipq806x/config-6.12
++++ b/target/linux/ipq806x/config-6.12
+@@ -534,3 +534,4 @@ CONFIG_ZLIB_INFLATE=y
+ CONFIG_ZSTD_COMMON=y
+ CONFIG_ZSTD_COMPRESS=y
+ CONFIG_ZSTD_DECOMPRESS=y
++CONFIG_SATA_PMP=y
+diff --git a/target/linux/ipq806x/files-6.12/arch/arm/boot/dts/qcom/qcom-ipq8064-e8350-v1.dts b/target/linux/ipq806x/files-6.12/arch/arm/boot/dts/qcom/qcom-ipq8064-e8350-v1.dts
+index eccd571..4d40971 100644
+--- a/target/linux/ipq806x/files-6.12/arch/arm/boot/dts/qcom/qcom-ipq8064-e8350-v1.dts
++++ b/target/linux/ipq806x/files-6.12/arch/arm/boot/dts/qcom/qcom-ipq8064-e8350-v1.dts
+@@ -270,6 +270,14 @@
+ 	status = "okay";
+ };
+ 
++&sata_phy {
++	status = "okay";
++};
++
++&sata {
++	status = "okay";
++};
++
+ &pcie0 {
+ 	status = "okay";
+ 

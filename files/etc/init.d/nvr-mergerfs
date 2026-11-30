@@ -1,0 +1,67 @@
+#!/bin/sh /etc/rc.common
+
+START=92
+STOP=18
+
+mount_pool() {
+	local pool_enabled ssd hdd pool minfree branches=""
+	pool_enabled=$(uci -q get cctv_nvr.main.pool_enabled || echo 1)
+	ssd=$(uci -q get cctv_nvr.main.ssd_mount || echo /mnt/ssd)
+	hdd=$(uci -q get cctv_nvr.main.hdd_mount || echo /mnt/hdd)
+	pool=$(uci -q get cctv_nvr.main.pool_mount || echo /mnt/nvr)
+	minfree=$(uci -q get cctv_nvr.main.pool_minfree || echo 10G)
+
+	[ "$pool_enabled" = "1" ] || return 0
+
+	if mountpoint -q "$ssd" 2>/dev/null; then
+		mkdir -p "${ssd}/recordings"
+		branches="$ssd"
+	fi
+	if mountpoint -q "$hdd" 2>/dev/null; then
+		mkdir -p "${hdd}/recordings"
+		if [ -n "$branches" ]; then
+			branches="${branches}:${hdd}"
+		else
+			branches="$hdd"
+		fi
+	fi
+
+	if [ -z "$branches" ]; then
+		logger -t nvr-mergerfs "Neither $ssd nor $hdd is mounted; skipping pool mount $pool"
+		return 0
+	fi
+
+	mkdir -p "$pool"
+	if mountpoint -q "$pool" 2>/dev/null; then
+		umount "$pool" 2>/dev/null || /usr/bin/mergerfs-fusermount -uz "$pool" 2>/dev/null || true
+	fi
+
+	modprobe fuse 2>/dev/null || true
+	/usr/bin/mergerfs \
+		-o "allow_other,use_ino,cache.files=partial,dropcacheonclose=true,category.create=ff,minfreespace=${minfree},moveonenospc=true,fsname=nvr_pool" \
+		"$branches" "$pool" </dev/null >/dev/null 2>&1 1000>&-
+	logger -t nvr-mergerfs "Mounted seamless pool $pool -> $branches (create=ff, minfreespace=$minfree)"
+}
+
+umount_pool() {
+	local pool
+	pool=$(uci -q get cctv_nvr.main.pool_mount || echo /mnt/nvr)
+	if mountpoint -q "$pool" 2>/dev/null; then
+		sync
+		umount "$pool" 2>/dev/null || /usr/bin/mergerfs-fusermount -u "$pool" 2>/dev/null || /usr/bin/mergerfs-fusermount -uz "$pool" 2>/dev/null || true
+		logger -t nvr-mergerfs "Unmounted seamless pool $pool"
+	fi
+}
+
+start() {
+	mount_pool
+}
+
+stop() {
+	umount_pool
+}
+
+restart() {
+	umount_pool
+	mount_pool
+}

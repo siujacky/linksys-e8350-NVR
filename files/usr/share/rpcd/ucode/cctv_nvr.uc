@@ -1,0 +1,2774 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { cursor } from 'uci';
+import { popen, open, readfile, writefile, stat, lsdir, unlink, mkdir, realpath } from 'fs';
+import { sha1, md5 } from 'digest';
+import * as socket from 'socket';
+
+function run_cmd(cmd) {
+	let p = popen(cmd + ' 2>&1', 'r');
+	if (!p) return { code: 1, output: 'popen failed' };
+	let out = p.read('all') || '';
+	let rc = p.close();
+	return { code: rc || 0, output: out };
+}
+
+function run_cmd_timeout(cmd, timeout_ms) {
+	let id = sprintf('%d_%d', time(), int(clock()[1] || 0));
+	let out_file = `/tmp/cctv_cmd_${id}.out`;
+	let rc = system(['sh', '-c', cmd + ` >${out_file} 2>/dev/null`], timeout_ms || 4000);
+	let data = readfile(out_file) || '';
+	unlink(out_file);
+	return { code: rc, output: data };
+}
+
+function sh_quote(s) {
+	return "'" + replace(sprintf('%s', s), "'", "'\\''") + "'";
+}
+
+function xml_escape(s) {
+	let r = sprintf('%s', s || '');
+	r = replace(r, /&/g, '&amp;');
+	r = replace(r, /</g, '&lt;');
+	r = replace(r, />/g, '&gt;');
+	r = replace(r, /"/g, '&quot;');
+	return r;
+}
+
+function xml_unescape(s) {
+	let r = sprintf('%s', s || '');
+	r = replace(r, /&amp;/g, '&');
+	r = replace(r, /&lt;/g, '<');
+	r = replace(r, /&gt;/g, '>');
+	r = replace(r, /&quot;/g, '"');
+	r = replace(r, /&apos;/g, "'");
+	return r;
+}
+
+function url_encode_cred(s) {
+	let out = '';
+	let str = sprintf('%s', s || '');
+	for (let i = 0; i < length(str); i++) {
+		let ch = substr(str, i, 1);
+		if (match(ch, /^[A-Za-z0-9._~-]$/))
+			out += ch;
+		else
+			out += sprintf('%%%02X', ord(ch));
+	}
+	return out;
+}
+
+function form_encode_obj(obj) {
+	let parts = [];
+	for (let k, v in obj) {
+		if (v == null) continue;
+		push(parts, url_encode_cred(k) + '=' + url_encode_cred(sprintf('%s', v)));
+	}
+	return join('&', parts);
+}
+
+function rand_bytes(n) {
+	let f = open('/dev/urandom', 'r');
+	if (!f) {
+		let fallback = '';
+		for (let i = 0; i < n; i++) fallback += chr((time() + i * 37) % 256);
+		return fallback;
+	}
+	let b = f.read(n);
+	f.close();
+	return b || '';
+}
+
+function rand_uuid() {
+	let h = hexenc(rand_bytes(16));
+	return sprintf('%s-%s-%s-%s-%s',
+		substr(h, 0, 8), substr(h, 8, 4), substr(h, 12, 4), substr(h, 16, 4), substr(h, 20, 12));
+}
+
+function get_mounts() {
+	let u = cursor();
+	let ssd = u.get('cctv_nvr', 'main', 'ssd_mount') || '/mnt/ssd';
+	let hdd = u.get('cctv_nvr', 'main', 'hdd_mount') || '/mnt/hdd';
+	let pool = u.get('cctv_nvr', 'main', 'pool_mount') || '/mnt/nvr';
+	let api_port = u.get('cctv_nvr', 'main', 'api_port') || '9997';
+	let webrtc_port = u.get('cctv_nvr', 'main', 'webrtc_port') || '8889';
+	let hls_port = u.get('cctv_nvr', 'main', 'hls_port') || '8888';
+	let playback_port = u.get('cctv_nvr', 'main', 'playback_port') || '9996';
+	let rtsp_port = u.get('cctv_nvr', 'main', 'rtsp_port') || '554';
+	let rtmp_port = u.get('cctv_nvr', 'main', 'rtmp_port') || '1935';
+	let srt_port = u.get('cctv_nvr', 'main', 'srt_port') || '8890';
+	u.unload();
+	return { ssd, hdd, pool, api_port, webrtc_port, hls_port, playback_port, rtsp_port, rtmp_port, srt_port };
+}
+
+function is_mounted(mount_path) {
+	let target = replace(mount_path || '', /\/+$/, '') || '/';
+	let txt = readfile('/proc/mounts') || '';
+	for (let line in split(txt, '\n')) {
+		let cols = split(line, /\s+/);
+		if (length(cols) >= 2 && cols[1] == target) return true;
+	}
+	return false;
+}
+
+function df_info(mount_path) {
+	if (!is_mounted(mount_path)) {
+		return { mounted: false, path: mount_path };
+	}
+	let r = run_cmd(`df -kP ${sh_quote(mount_path)}`);
+	let lines = split(trim(r.output), '\n');
+	if (length(lines) < 2) return { mounted: true, path: mount_path };
+	let cols = split(lines[1], /\s+/);
+	return {
+		mounted: true,
+		path: mount_path,
+		device: cols[0] || '',
+		total_kb: int(cols[1] || '0'),
+		used_kb: int(cols[2] || '0'),
+		avail_kb: int(cols[3] || '0'),
+		used_pct: int(replace(cols[4] || '0', '%', ''))
+	};
+}
+
+function valid_sd_dev(dev) {
+	return (type(dev) == 'string' && match(dev, /^sd[a-z][0-9]*$/) != null);
+}
+
+function valid_camlan_ip(ip) {
+	if (type(ip) != 'string') return false;
+	let m = match(ip, /^10\.10\.20\.(\d{1,3})$/);
+	if (!m) return false;
+	let oct = int(m[1]);
+	return (oct >= 2 && oct <= 254);
+}
+
+function source_has_ip(src, ip) {
+	let pos = index(src, ip);
+	if (pos < 0) return false;
+	let next_ch = substr(src, pos + length(ip), 1);
+	return (next_ch == '' || next_ch == ':' || next_ch == '/' || next_ch == '?');
+}
+
+function get_iface_ipv4s(dev) {
+	let r = run_cmd(`ip -4 -o addr show dev ${sh_quote(dev)}`);
+	let ips = [];
+	if (r.code == 0) {
+		for (let line in split(trim(r.output), '\n')) {
+			let m = match(line, /inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+)/);
+			if (m) push(ips, m[1]);
+		}
+	}
+	return ips;
+}
+
+function get_camlan_mac_map() {
+	let m = {};
+	let lease_txt = readfile('/tmp/dhcp.leases') || '';
+	for (let line in split(trim(lease_txt), '\n')) {
+		let cols = split(line, /\s+/);
+		if (length(cols) >= 3 && valid_camlan_ip(cols[2])) m[cols[2]] = lc(cols[1]);
+	}
+	let neigh = run_cmd('ip -4 neigh show dev br-camlan');
+	if (neigh.code == 0) {
+		for (let line in split(trim(neigh.output), '\n')) {
+			let cols = split(line, /\s+/);
+			if (length(cols) >= 5 && valid_camlan_ip(cols[0]) && cols[3] == 'lladdr') {
+				m[cols[0]] = lc(cols[4]);
+			}
+		}
+	}
+	return m;
+}
+
+function inject_rtsp_creds(rtsp_url, user, pass) {
+	if (!rtsp_url || !user) return rtsp_url;
+	if (match(rtsp_url, /^rtsp:\/\/[^\/]+@/)) return rtsp_url;
+	let auth = url_encode_cred(user) + (pass ? (':' + url_encode_cred(pass)) : '') + '@';
+	return replace(rtsp_url, /^rtsp:\/\//, 'rtsp://' + auth);
+}
+
+// --- Pure ucode HTTP/1.1 + Digest + ONVIF SOAP Client ---
+function build_wsse_header(user, pass) {
+	if (!user) return '';
+	let tm = gmtime();
+	let created = sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ',
+		tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec);
+	let nonce_raw = rand_bytes(16);
+	let nonce_b64 = b64enc(nonce_raw);
+	let digest_hex = sha1(nonce_raw + created + (pass || ''));
+	let digest_b64 = b64enc(hexdec(digest_hex));
+	return '<s:Header>' +
+		'<Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">' +
+		'<UsernameToken>' +
+		`<Username>${xml_escape(user)}</Username>` +
+		`<Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest_b64}</Password>` +
+		`<Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">${nonce_b64}</Nonce>` +
+		`<Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${created}</Created>` +
+		'</UsernameToken></Security></s:Header>';
+}
+
+function parse_http_url(u) {
+	let m = match(u || '', /^http:\/\/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(:([0-9]+))?(\/.*)?$/);
+	if (!m) return null;
+	return { host: m[1], port: int(m[3] || '80'), path: m[4] || '/' };
+}
+
+function dechunk_http(body) {
+	let out = '';
+	let pos = 0;
+	let total = length(body);
+	while (pos < total) {
+		let crlf = index(body, '\r\n', pos);
+		if (crlf < 0) break;
+		let sz_line = trim(split(substr(body, pos, crlf - pos), ';')[0] || '0');
+		let sz = int('0x' + sz_line);
+		if (sz <= 0) break;
+		out += substr(body, crlf + 2, sz);
+		pos = crlf + 2 + sz + 2;
+	}
+	return length(out) > 0 ? out : body;
+}
+
+function http_request_raw(method, host, port, path, content_type, body, headers_extra, timeout_ms) {
+	let s = socket.create(socket.AF_INET, socket.SOCK_STREAM);
+	if (!s) return { status: 0, headers: '', body: '' };
+	let sec_to = int((timeout_ms || 3000) / 1000);
+	if (sec_to < 1) sec_to = 1;
+	s.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, sec_to);
+	s.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, sec_to);
+	let ok = s.connect(host, port);
+	if (!ok) {
+		s.close();
+		return { status: 0, headers: '', body: '' };
+	}
+	let b = body || '';
+	let req = `${method} ${path} HTTP/1.1\r\n` +
+		`Host: ${host}:${port}\r\n` +
+		`Connection: close\r\n`;
+	if (method == 'POST') {
+		req += `Content-Type: ${content_type || 'application/x-www-form-urlencoded'}\r\n`;
+		req += `Content-Length: ${length(b)}\r\n`;
+	}
+	req += (headers_extra || '') + `\r\n` + b;
+	s.send(req);
+
+	let raw = '';
+	let deadline = time() + sec_to + 2;
+	while (time() <= deadline) {
+		let ev = socket.poll(1500, [s, socket.POLLIN]);
+		if (!ev || length(ev) == 0 || !(ev[0][1] & socket.POLLIN)) break;
+		let chunk = s.recv(8192);
+		if (!chunk || length(chunk) == 0) break;
+		raw += chunk;
+		if (length(raw) > 262144) break;
+	}
+	s.close();
+
+	let sep = index(raw, '\r\n\r\n');
+	if (sep < 0) return { status: 0, headers: raw, body: '' };
+	let hdrs = substr(raw, 0, sep);
+	let resp_b = substr(raw, sep + 4);
+	let sm = match(hdrs, /^HTTP\/[0-9.]+\s+([0-9]+)/);
+	let status = sm ? int(sm[1]) : 0;
+	if (match(lc(hdrs), /transfer-encoding:\s*chunked/)) {
+		resp_b = dechunk_http(resp_b);
+	}
+	return { status: status, headers: hdrs, body: resp_b };
+}
+
+function build_digest_auth(www_hdr, method, uri, user, pass) {
+	let rm = match(www_hdr, /realm="([^"]+)"/);
+	let nm = match(www_hdr, /nonce="([^"]+)"/);
+	if (!rm || !nm) return null;
+	let realm = rm[1];
+	let nonce = nm[1];
+	let qm = match(www_hdr, /qop="([^"]+)"/);
+	let om = match(www_hdr, /opaque="([^"]+)"/);
+	let ha1 = md5(`${user}:${realm}:${pass}`);
+	let ha2 = md5(`${method}:${uri}`);
+	let auth = '';
+	if (qm && index(qm[1], 'auth') >= 0) {
+		let nc = '00000001';
+		let cnonce = substr(hexenc(rand_bytes(8)), 0, 16);
+		let resp = md5(`${ha1}:${nonce}:${nc}:${cnonce}:auth:${ha2}`);
+		auth = `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${uri}", qop=auth, nc=${nc}, cnonce="${cnonce}", response="${resp}"`;
+	} else {
+		let resp = md5(`${ha1}:${nonce}:${ha2}`);
+		auth = `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${resp}"`;
+	}
+	if (om) auth += `, opaque="${om[1]}"`;
+	return auth;
+}
+
+function cctv_sd_http(method, ip, path, form_body, user, pass, timeout_ms) {
+	if (!valid_camlan_ip(ip)) return { status: 0, headers: '', body: '', json: null };
+	let extra = (method == 'POST') ? 'X-CCTV-Request: 1\r\n' : '';
+	let ct = 'application/x-www-form-urlencoded';
+	let res = http_request_raw(method, ip, 80, path, ct, form_body || '', extra, timeout_ms || 3000);
+	if (res.status == 401 && user && pass) {
+		let wm = match(res.headers, /WWW-Authenticate:\s*(Digest[^\r\n]+)/i);
+		if (wm) {
+			let auth = build_digest_auth(wm[1], method, path, user, pass);
+			if (auth) {
+				res = http_request_raw(method, ip, 80, path, ct, form_body || '', extra + `Authorization: ${auth}\r\n`, timeout_ms || 3000);
+			}
+		} else if (match(res.headers, /WWW-Authenticate:\s*Basic/i)) {
+			let bauth = b64enc(`${user}:${pass}`);
+			res = http_request_raw(method, ip, 80, path, ct, form_body || '', extra + `Authorization: Basic ${bauth}\r\n`, timeout_ms || 3000);
+		}
+	}
+	let parsed = null;
+	if (length(res.body) > 1 && substr(trim(res.body), 0, 1) == '{') {
+		try { parsed = json(res.body); } catch (e) {}
+	}
+	res.json = parsed;
+	return res;
+}
+
+function detect_cctv_sd_camera(ip) {
+	if (!valid_camlan_ip(ip)) return { detected: false };
+	// 1. Check dedicated /api/adopt/info endpoint (cctv-sd managed-mode capable)
+	let r1 = cctv_sd_http('GET', ip, '/api/adopt/info', '', '', '', 1500);
+	if (r1.status == 200 && r1.json && (r1.json.firmware || r1.json.model || r1.json.rtsp_hd)) {
+		return {
+			detected: true,
+			supports_adopt: true,
+			auth_required: !!r1.json.password_set,
+			info: r1.json
+		};
+	}
+	// 2. Fallback: check existing cctv-sd v0.8/v0.9 /api/status
+	let r2 = cctv_sd_http('GET', ip, '/api/status', '', '', '', 1500);
+	if (r2.status == 200 && r2.json && r2.json.firmware && (r2.json.ptz_cal || r2.json.rtsp)) {
+		return {
+			detected: true,
+			supports_adopt: false,
+			auth_required: !!r2.json.auth,
+			info: {
+				model: 'SWIFI-SE3KPT',
+				firmware: r2.json.firmware || 'cctv-sd',
+				name: r2.json.name || '',
+				managed: !!r2.json.managed,
+				nvr_host: r2.json.nvr_host || '',
+				password_set: !!r2.json.auth,
+				rtsp_hd: '/live/HD',
+				rtsp_sd: '/live/profile.0'
+			}
+		};
+	}
+	if (r2.status == 401 && match(lc(r2.headers), /realm="[^"]*(cctv|swann|onvif)[^"]*"/)) {
+		return {
+			detected: true,
+			supports_adopt: false,
+			auth_required: true,
+			info: {
+				model: 'SWIFI-SE3KPT',
+				firmware: 'cctv-sd (auth enabled)',
+				managed: false,
+				password_set: true,
+				rtsp_hd: '/live/HD',
+				rtsp_sd: '/live/profile.0'
+			}
+		};
+	}
+	return { detected: false };
+}
+
+function load_managed_cam(section) {
+	if (!section || !match(section, /^[A-Za-z0-9_-]{1,32}$/)) return null;
+	let u = cursor();
+	let sec = u.get_all('cctv_nvr', section);
+	u.unload();
+	if (!sec || sec['.type'] != 'camera') return null;
+	let ip = sec.cam_ip || '';
+	if (!ip && sec.source) {
+		let m = match(sec.source, /@?(10\.10\.20\.\d{1,3})/);
+		if (m) ip = m[1];
+	}
+	if (!valid_camlan_ip(ip)) return null;
+	return {
+		section: section,
+		name: sec.name || section,
+		ip: ip,
+		user: sec.cam_user || 'admin',
+		pass: sec.cam_pass || '',
+		cam_type: sec.cam_type || '',
+		managed: (sec.cam_managed == '1'),
+		webui_locked: (sec.cam_webui_locked == '1')
+	};
+}
+
+function onvif_soap_call(url, body_inner, user, pass) {
+	let p = parse_http_url(url);
+	if (!p || !valid_camlan_ip(p.host)) return { status: 0, body: '' };
+	let env = '<?xml version="1.0" encoding="utf-8"?>' +
+		'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" ' +
+		'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" ' +
+		'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" ' +
+		'xmlns:tt="http://www.onvif.org/ver10/schema">' +
+		build_wsse_header(user, pass) +
+		`<s:Body>${body_inner}</s:Body></s:Envelope>`;
+
+	let res = http_request_raw('POST', p.host, p.port, p.path, 'application/soap+xml; charset=utf-8', env, '', 3000);
+	if (res.status == 401 && user) {
+		let wm = match(res.headers, /WWW-Authenticate:\s*(Digest[^\r\n]+)/i);
+		if (wm) {
+			let auth = build_digest_auth(wm[1], 'POST', p.path, user, pass || '');
+			if (auth) {
+				let env2 = '<?xml version="1.0" encoding="utf-8"?>' +
+					'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" ' +
+					'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" ' +
+					'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" ' +
+					'xmlns:tt="http://www.onvif.org/ver10/schema">' +
+					build_wsse_header(user, pass) +
+					`<s:Body>${body_inner}</s:Body></s:Envelope>`;
+				res = http_request_raw('POST', p.host, p.port, p.path, 'application/soap+xml; charset=utf-8', env2, `Authorization: ${auth}\r\n`, 3000);
+			}
+		} else if (match(res.headers, /WWW-Authenticate:\s*Basic/i)) {
+			let bauth = b64enc(`${user}:${pass || ''}`);
+			res = http_request_raw('POST', p.host, p.port, p.path, 'application/soap+xml; charset=utf-8', env, `Authorization: Basic ${bauth}\r\n`, 3000);
+		}
+	}
+	return res;
+}
+
+function parse_rtsp_url(rtsp_url) {
+	let m = match(rtsp_url || '', /^rtsp:\/\/([^\/]+)(\/.*)?$/);
+	if (!m) return null;
+	let auth_host = m[1];
+	let path = m[2] || '/';
+	let user = '';
+	let pass = '';
+	let hostport = auth_host;
+	let at = rindex(auth_host, '@');
+	if (at >= 0) {
+		let up = substr(auth_host, 0, at);
+		hostport = substr(auth_host, at + 1);
+		let cl = index(up, ':');
+		if (cl >= 0) {
+			user = substr(up, 0, cl);
+			pass = substr(up, cl + 1);
+		} else {
+			user = up;
+		}
+	}
+	let host = hostport;
+	let port = 554;
+	let hcl = index(hostport, ':');
+	if (hcl >= 0) {
+		host = substr(hostport, 0, hcl);
+		port = int(substr(hostport, hcl + 1)) || 554;
+	}
+	let clean_url = `rtsp://${host}:${port}${path}`;
+	return { host, port, path, user, pass, clean_url };
+}
+
+function rtsp_recv_response(s, timeout_ms) {
+	let buf = '';
+	let deadline = time() + int(((timeout_ms || 2000) + 999) / 1000);
+	while (time() <= deadline && length(buf) < 65536) {
+		let ev = socket.poll(1200, [s, socket.POLLIN]);
+		if (!ev || length(ev) == 0 || !(ev[0][1] & socket.POLLIN)) break;
+		let chunk = s.recv(4096);
+		if (!chunk || length(chunk) == 0) break;
+		buf += chunk;
+		let hdr_end = index(buf, '\r\n\r\n');
+		if (hdr_end >= 0) {
+			let hdr = substr(buf, 0, hdr_end);
+			let body = substr(buf, hdr_end + 4);
+			let cl_m = match(hdr, /Content-Length:[[:space:]]*([0-9]+)/i);
+			let cl = cl_m ? int(cl_m[1]) : 0;
+			if (length(body) >= cl) break;
+		}
+	}
+	return buf;
+}
+
+function rtsp_describe_probe(rtsp_url, timeout_ms) {
+	let p = parse_rtsp_url(rtsp_url);
+	if (!p || !p.host) return null;
+	let s = socket.create(socket.AF_INET, socket.SOCK_STREAM);
+	if (!s) return null;
+	let sec_to = int(((timeout_ms || 2000) + 999) / 1000);
+	if (sec_to < 1) sec_to = 1;
+	s.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, sec_to);
+	s.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, sec_to);
+	if (!s.connect(p.host, p.port)) {
+		s.close();
+		return null;
+	}
+
+	let send_desc = function(cseq, auth_hdr) {
+		let req = `DESCRIBE ${p.clean_url} RTSP/1.0\r\nCSeq: ${cseq}\r\nAccept: application/sdp\r\nUser-Agent: CCTV-NVR/1.0\r\n`;
+		if (auth_hdr) req += `Authorization: ${auth_hdr}\r\n`;
+		req += '\r\n';
+		s.send(req);
+		return rtsp_recv_response(s, timeout_ms || 1800);
+	};
+
+	let resp = send_desc(1, '');
+	let st_m = match(resp, /^RTSP\/[0-9.]+[[:space:]]+([0-9]{3})/);
+	let code = st_m ? int(st_m[1]) : 0;
+
+	if (code == 401 && p.user) {
+		let auth_hdr = '';
+		let realm_m = match(resp, /realm="([^"]*)"/i);
+		let nonce_m = match(resp, /nonce="([^"]*)"/i);
+		if (realm_m && nonce_m) {
+			let realm = realm_m[1];
+			let nonce = nonce_m[1];
+			let ha1 = md5(`${p.user}:${realm}:${p.pass}`);
+			let ha2 = md5(`DESCRIBE:${p.clean_url}`);
+			let dig = md5(`${ha1}:${nonce}:${ha2}`);
+			auth_hdr = `Digest username="${p.user}", realm="${realm}", nonce="${nonce}", uri="${p.clean_url}", response="${dig}"`;
+		} else {
+			auth_hdr = 'Basic ' + b64enc(`${p.user}:${p.pass}`);
+		}
+		resp = send_desc(2, auth_hdr);
+		st_m = match(resp, /^RTSP\/[0-9.]+[[:space:]]+([0-9]{3})/);
+		code = st_m ? int(st_m[1]) : 0;
+	}
+	try { s.close(); } catch (e) {}
+
+	if (code != 200) return null;
+
+	// Parse SDP video codec / dimensions / framerate cleanly (POSIX ERE!)
+	let codec = 'h264';
+	let width = 0;
+	let height = 0;
+	let fps = '';
+	let lines = split(resp, /\r?\n/);
+	let in_video = false;
+	for (let ln in lines) {
+		if (substr(ln, 0, 2) == 'm=') {
+			in_video = (substr(ln, 0, 7) == 'm=video');
+			continue;
+		}
+		if (!in_video) continue;
+		let rm = match(ln, /^a=rtpmap:[0-9]+[[:space:]]+([A-Za-z0-9_-]+)/);
+		if (rm) {
+			let c = lc(rm[1]);
+			if (c == 'h265' || c == 'hevc') codec = 'hevc';
+			else if (c == 'h264' || c == 'avc') codec = 'h264';
+			else if (c == 'jpeg' || c == 'mjpeg') codec = 'mjpeg';
+			else codec = c;
+		}
+		let fm = match(ln, /^a=framesize:[0-9]+[[:space:]]+([0-9]+)-([0-9]+)/);
+		if (fm) { width = int(fm[1]); height = int(fm[2]); }
+		let xm = match(ln, /^a=x-dimensions:([0-9]+),([0-9]+)/);
+		if (xm) { width = int(xm[1]); height = int(xm[2]); }
+		let fr = match(ln, /^a=framerate:([0-9.]+)/);
+		if (fr) fps = fr[1] + ' fps';
+	}
+	return { codec: codec, width: width, height: height, fps: fps };
+}
+
+function ffprobe_stream(rtsp_url) {
+	// Fast pure-ucode RTSP DESCRIBE probe (~50ms; works on H.264/H.265/MJPEG without software decoder!)
+	return rtsp_describe_probe(rtsp_url, 1800);
+}
+
+function fetch_http_jpeg_b64(url, user, pass) {
+	if (!url || !match(url, /^https?:\/\//)) return '';
+	let u = url;
+	if (user && !match(url, /^https?:\/\/[^\/]+@/)) {
+		let auth = url_encode_cred(user) + (pass ? ':' + url_encode_cred(pass) : '') + '@';
+		u = replace(url, /^(https?:\/\/)/, `$1${auth}`);
+	}
+	let r = run_cmd_timeout(`uclient-fetch --no-check-certificate -qO- -T 2 ${sh_quote(u)}`, 2500);
+	if (r.code == 0 && length(r.output) > 200 && substr(r.output, 0, 2) == '\xff\xd8') {
+		return 'data:image/jpeg;base64,' + b64enc(r.output);
+	}
+	return '';
+}
+
+function grab_snapshot_b64(rtsp_url, codec_hint, ip, user, pass) {
+	// 1. Try common fast HTTP JPEG snapshot URLs on the camera (<1.5s)
+	if (ip) {
+		for (let path in ['/snapshot.jpg', '/snap.jpg', '/api/snapshot', '/jpg/image.jpg']) {
+			let b64 = fetch_http_jpeg_b64(`http://${ip}${path}`, user || '', pass || '');
+			if (b64) return b64;
+		}
+	}
+	// 2. Only invoke ffmpeg if stream is MJPEG (OpenWrt libffmpeg-full lacks software H.264/HEVC decoders)
+	if (codec_hint == 'mjpeg' && rtsp_url) {
+		let r = run_cmd_timeout(
+			`ffmpeg -hide_banner -loglevel error -rtsp_transport tcp -i ${sh_quote(rtsp_url)} -frames:v 1 -vf scale=480:-1 -q:v 6 -f image2pipe -vcodec mjpeg -`,
+			3000
+		);
+		if (r.code == 0 && length(r.output) > 200 && substr(r.output, 0, 2) == '\xff\xd8') {
+			return 'data:image/jpeg;base64,' + b64enc(r.output);
+		}
+	}
+	return '';
+}
+
+function walk_recordings(base_dir, rel_dir, tier, camera_filter, out) {
+	let dir = rel_dir ? (base_dir + '/' + rel_dir) : base_dir;
+	let entries = lsdir(dir);
+	if (!entries) return;
+	for (let name in entries) {
+		if (name == '.' || name == '..') continue;
+		let rel = rel_dir ? (rel_dir + '/' + name) : name;
+		let full = base_dir + '/' + rel;
+		let st = stat(full);
+		if (!st) continue;
+		if (st.type == 'directory') {
+			if (!rel_dir && camera_filter && camera_filter != '' && name != camera_filter)
+				continue;
+			walk_recordings(base_dir, rel, tier, camera_filter, out);
+		} else if (st.type == 'file') {
+			let parts = split(rel, '/');
+			let cam = length(parts) > 1 ? parts[0] : 'root';
+			push(out, {
+				tier: tier,
+				camera: cam,
+				rel_path: rel,
+				name: name,
+				size: st.size || 0,
+				mtime: st.mtime || 0
+			});
+		}
+	}
+}
+
+
+const NGINX_PROXY_DIR = '/etc/nginx/cam_proxies';
+
+function normalize_mac_slug(mac, ip) {
+	let hex = lc(replace(trim(mac || ''), /[^0-9a-fA-F]/g, ''));
+	if (length(hex) == 12) {
+		return substr(hex, 0, 2) + '-' + substr(hex, 2, 2) + '-' + substr(hex, 4, 2) + '-' +
+		       substr(hex, 6, 2) + '-' + substr(hex, 8, 2) + '-' + substr(hex, 10, 2);
+	}
+	return replace(trim(ip || 'cam'), /[^0-9A-Za-z_-]/g, '-');
+}
+
+function lookup_mac_by_ip(ip) {
+	let leases = readfile('/tmp/dhcp.leases') || '';
+	for (let ln in split(leases, /\r?\n/)) {
+		let f = split(trim(ln), /[[:space:]]+/);
+		if (length(f) >= 3 && f[2] == ip && match(f[1], /^[0-9A-Fa-f:]{17}$/)) return lc(f[1]);
+	}
+	let arp = readfile('/proc/net/arp') || '';
+	for (let ln in split(arp, /\r?\n/)) {
+		let f = split(trim(ln), /[[:space:]]+/);
+		if (length(f) >= 4 && f[0] == ip && match(f[3], /^[0-9A-Fa-f:]{17}$/) && f[3] != '00:00:00:00:00:00') return lc(f[3]);
+	}
+	return '';
+}
+
+function list_nginx_cam_proxies() {
+	let out = [];
+	let files = lsdir(NGINX_PROXY_DIR) || [];
+	for (let fn in files) {
+		if (!match(fn, /\.conf$/) || fn == '00-placeholder.conf') continue;
+		let body = readfile(NGINX_PROXY_DIR + '/' + fn) || '';
+		let first = split(body, /\r?\n/)[0] || '';
+		// Format: # CAM_PROXY|slug|mac|ip|port|scheme
+		if (substr(first, 0, 12) == '# CAM_PROXY|') {
+			let parts = split(substr(first, 12), '|');
+			if (length(parts) >= 5) {
+				push(out, {
+					section: parts[0],
+					mac_slug: parts[0],
+					mac: parts[1] || '',
+					path: '/proxy/' + parts[0] + '/',
+					dest_ip: parts[2] || '',
+					dest_port: int(parts[3] || '80'),
+					scheme: parts[4] || 'http',
+					mode: 'nginx'
+				});
+			}
+		}
+	}
+	sort(out, (a, b) => (a.mac_slug < b.mac_slug ? -1 : 1));
+	return out;
+}
+
+function build_nginx_proxy_conf(slug, mac, ip, cport) {
+	let scheme = (cport == 443) ? 'https' : 'http';
+	let hex = replace(slug, /-/g, '');
+	let colon_mac = (length(hex) == 12)
+		? (substr(hex, 0, 2) + ':' + substr(hex, 2, 2) + ':' + substr(hex, 4, 2) + ':' +
+		   substr(hex, 6, 2) + ':' + substr(hex, 8, 2) + ':' + substr(hex, 10, 2))
+		: '';
+	let base = `/proxy/${slug}`;
+	let shim = `<head><script>(function(){var P="${base}";function fix(u){return(typeof u==="string"&&u.charAt(0)==="/"&&u.indexOf("/proxy/")!==0&&u.indexOf("//")!==0)?P+u:u;}var _f=window.fetch;if(_f){window.fetch=function(r,i){if(typeof r==="string")r=fix(r);else if(r&&typeof r.url==="string"&&r.url.indexOf(location.origin+"/")===0&&r.url.indexOf(location.origin+"/proxy/")!==0){try{r=new Request(location.origin+P+r.url.slice(location.origin.length),r);}catch(e){}}return _f.call(this,r,i);};}var _o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=fix(u);return _o.apply(this,arguments);};})();</script>`;
+
+	let conf = `# CAM_PROXY|${slug}|${mac}|${ip}|${cport}|${scheme}\n`;
+	conf += `location = ${base} { return 301 ${base}/; }\n`;
+	if (length(hex) == 12 && hex != slug) {
+		conf += `location = /proxy/${hex} { return 301 ${base}/; }\n`;
+		conf += `location ^~ /proxy/${hex}/ { rewrite ^/proxy/${hex}/(.*)$ ${base}/$1 permanent; }\n`;
+	}
+	if (colon_mac && colon_mac != slug) {
+		conf += `location = /proxy/${colon_mac} { return 301 ${base}/; }\n`;
+		conf += `location ^~ /proxy/${colon_mac}/ { rewrite ^/proxy/${colon_mac}/(.*)$ ${base}/$1 permanent; }\n`;
+	}
+	conf += `location ^~ ${base}/ {\n`;
+	conf += `	proxy_pass ${scheme}://${ip}:${cport}/;\n`;
+	if (scheme == 'https') conf += `	proxy_ssl_verify off;\n`;
+	conf += `	proxy_http_version 1.1;\n`;
+	conf += `	proxy_set_header Host ${ip}:${cport};\n`;
+	conf += `	proxy_set_header Upgrade $http_upgrade;\n`;
+	conf += `	proxy_set_header Connection $connection_upgrade;\n`;
+	conf += `	proxy_set_header Accept-Encoding "";\n`;
+	conf += `	proxy_buffering off;\n`;
+	conf += `	proxy_read_timeout 120s;\n`;
+	conf += `	proxy_redirect ~^https?://[^/]+(/.*)$ ${base}$1;\n`;
+	conf += `	proxy_redirect / ${base}/;\n`;
+	conf += `	sub_filter_once off;\n`;
+	conf += `	sub_filter_types text/css application/javascript text/javascript;\n`;
+	conf += `	sub_filter '<head>' '${shim}';\n`;
+	conf += `	sub_filter 'href="/' 'href="${base}/';\n`;
+	conf += `	sub_filter 'src="/' 'src="${base}/';\n`;
+	conf += `	sub_filter 'action="/' 'action="${base}/';\n`;
+	conf += `	sub_filter "href='/" "href='${base}/";\n`;
+	conf += `	sub_filter "src='/" "src='${base}/";\n`;
+	conf += `	sub_filter "'/api/" "'${base}/api/";\n`;
+	conf += `	sub_filter '"/api/' '"${base}/api/';\n`;
+	conf += `}\n`;
+	return conf;
+}
+
+
+/* TELEMETRY_HELPERS_START */
+function read_diskstats_for_dev(dev_path) {
+	if (!dev_path || substr(dev_path, 0, 5) != '/dev/') return null;
+	let dname = substr(dev_path, 5);
+	let ds = readfile('/proc/diskstats') || '';
+	for (let ln in split(ds, /\r?\n/)) {
+		let f = split(trim(ln), /[[:space:]]+/);
+		if (length(f) >= 12 && f[2] == dname) {
+			return {
+				device: dname,
+				reads: int(f[3] || '0'),
+				read_bytes: int(f[5] || '0') * 512,
+				writes: int(f[7] || '0'),
+				write_bytes: int(f[9] || '0') * 512,
+				io_in_progress: int(f[11] || '0')
+			};
+		}
+	}
+	return null;
+}
+
+function read_cpu_stat() {
+	let st = readfile('/proc/stat') || '';
+	let first = split(st, /\r?\n/)[0] || '';
+	let f = split(trim(first), /[[:space:]]+/);
+	let total = 0;
+	let idle = 0;
+	let iowait = 0;
+	if (length(f) >= 6 && f[0] == 'cpu') {
+		for (let i = 1; i < length(f); i++) total += int(f[i] || '0');
+		idle = int(f[4] || '0') + int(f[5] || '0');
+		iowait = int(f[5] || '0');
+	}
+	let max_temp = null;
+	let zones = lsdir('/sys/class/thermal') || [];
+	for (let z in zones) {
+		if (substr(z, 0, 12) != 'thermal_zone') continue;
+		let tv = trim(readfile(`/sys/class/thermal/${z}/temp`) || '');
+		if (match(tv, /^[0-9]+$/)) {
+			let c = int(tv) / 1000;
+			if (c > 0 && c < 130 && (max_temp == null || c > max_temp)) max_temp = c;
+		}
+	}
+	return { total: total, idle: idle, iowait: iowait, temp_c: max_temp };
+}
+
+function read_net_dev_counters() {
+	let out = { camlan: { rx_bytes: 0, tx_bytes: 0 }, homelan: { rx_bytes: 0, tx_bytes: 0 } };
+	let txt = readfile('/proc/net/dev') || '';
+	for (let ln in split(txt, /\r?\n/)) {
+		let colon = index(ln, ':');
+		if (colon < 0) continue;
+		let ifn = trim(substr(ln, 0, colon));
+		if (ifn != 'br-camlan' && ifn != 'wan') continue;
+		let f = split(trim(substr(ln, colon + 1)), /[[:space:]]+/);
+		if (length(f) >= 10) {
+			let entry = { rx_bytes: int(f[0] || '0'), tx_bytes: int(f[8] || '0') };
+			if (ifn == 'br-camlan') out.camlan = entry;
+			else out.homelan = entry;
+		}
+	}
+	return out;
+}
+
+function read_proc_rss_kb(proc_name) {
+	let r = run_cmd(`pidof ${proc_name}`);
+	if (r.code != 0 || length(trim(r.output)) == 0) return 0;
+	let total = 0;
+	for (let p in split(trim(r.output), /[[:space:]]+/)) {
+		let st = readfile(`/proc/${p}/status`) || '';
+		let m = match(st, /VmRSS:[[:space:]]+([0-9]+)[[:space:]]+kB/);
+		if (m) total += int(m[1]);
+	}
+	return total;
+}
+/* TELEMETRY_HELPERS_END */
+
+const methods = {
+	status: {
+		call: function() {
+			let cfg = get_mounts();
+			let pid_r = run_cmd('pidof mediamtx');
+			let pid = trim(pid_r.output);
+			let running = (pid_r.code == 0 && length(pid) > 0);
+			let rss_kb = 0;
+			if (running) {
+				let first_pid = split(pid, /\s+/)[0];
+				let st_txt = readfile(`/proc/${first_pid}/status`) || '';
+				let m = match(st_txt, /VmRSS:\s+(\d+)\s+kB/);
+				if (m) rss_kb = int(m[1]);
+			}
+
+			let enabled = !!stat('/etc/rc.d/S95mediamtx');
+
+			// Map managed camera metadata & recording flag from UCI (never exposing cam_pass)
+			let u = cursor();
+			let nvr_all = u.get_all('cctv_nvr') || {};
+			let managed_by_name = {};
+			let record_by_name = {};
+			let has_ext_storage = (is_mounted(cfg.pool) || is_mounted(cfg.ssd) || is_mounted(cfg.hdd));
+			for (let sname, sec in nvr_all) {
+				if (sec['.type'] != 'camera') continue;
+				let cname = sec.name || sname;
+				if (sec.record == '1' && sec.enabled == '1' && has_ext_storage) {
+					record_by_name[cname] = true;
+				}
+				if (sec.cam_type == 'cctv_sd' || sec.cam_managed == '1') {
+					managed_by_name[cname] = {
+						section: sname,
+						cam_type: sec.cam_type || 'cctv_sd',
+						cam_ip: sec.cam_ip || '',
+						managed: (sec.cam_managed == '1'),
+						webui_locked: (sec.cam_webui_locked == '1')
+					};
+				}
+			}
+			u.unload();
+
+			let paths = [];
+			if (running) {
+				let api_r = run_cmd(`uclient-fetch -qO- -T 2 http://127.0.0.1:${cfg.api_port}/v3/paths/list`);
+				if (api_r.code == 0 && length(api_r.output) > 0) {
+					try {
+						let j = json(api_r.output);
+						if (j && type(j.items) == 'array') {
+							for (let it in j.items) {
+								let pname = it.name || '';
+								let mg = managed_by_name[pname] || null;
+								push(paths, {
+									name: pname,
+									ready: !!it.ready,
+									tracks: it.tracks || [],
+									bytesReceived: it.bytesReceived || 0,
+									bytesSent: it.bytesSent || 0,
+									readers: type(it.readers) == 'array' ? length(it.readers) : 0,
+									record: !!((it.conf && it.conf.record) || record_by_name[pname]),
+									managed_info: mg
+								});
+							}
+						}
+					} catch (e) {}
+				}
+			}
+
+			let meminfo = readfile('/proc/meminfo') || '';
+			let mt = match(meminfo, /MemTotal:\s+(\d+)/);
+			let ma = match(meminfo, /MemAvailable:\s+(\d+)/);
+			let loadavg = trim(readfile('/proc/loadavg') || '');
+
+			let st_pool = df_info(cfg.pool);
+			let st_ssd = df_info(cfg.ssd);
+			let st_hdd = df_info(cfg.hdd);
+			let up_raw = trim(readfile('/proc/uptime') || '');
+			let uptime_s = int(split(up_raw, /[[:space:]]+/)[0] || '0');
+			let clk = clock();
+			let ts_ms = (clk[0] * 1000) + int((clk[1] || 0) / 1000000);
+
+			// Physical camera grouping summary (cam1 + cam1_sub = 1 physical camera!)
+			let p_by_name = {};
+			let active_viewers = 0;
+			let streams_online = 0;
+			let streams_recording = 0;
+			for (let it in paths) {
+				p_by_name[it.name] = it;
+				active_viewers += (it.readers || 0);
+				if (it.ready) streams_online++;
+				if (it.record) streams_recording++;
+			}
+			let cams_total = 0;
+			let cams_online = 0;
+			let cams_recording = 0;
+			for (let it in paths) {
+				if (match(it.name, /_sub$/)) {
+					let base = replace(it.name, /_sub$/, '');
+					if (p_by_name[base]) continue;
+				}
+				let sub = p_by_name[it.name + '_sub'];
+				cams_total++;
+				if (it.ready || (sub && sub.ready)) cams_online++;
+				if (it.record || (sub && sub.record)) cams_recording++;
+			}
+
+			return {
+				running: running,
+				enabled: enabled,
+				pid: pid,
+				rss_kb: rss_kb,
+				nginx_rss_kb: read_proc_rss_kb('nginx'),
+				ports: {
+					rtsp: cfg.rtsp_port,
+					rtmp: cfg.rtmp_port,
+					hls: cfg.hls_port,
+					webrtc: cfg.webrtc_port,
+					srt: cfg.srt_port,
+					playback: cfg.playback_port
+				},
+				network: {
+					home_lan_ips: get_iface_ipv4s('wan'),
+					camlan_ips: get_iface_ipv4s('br-camlan')
+				},
+				paths: paths,
+				system: {
+					mem_total_kb: mt ? int(mt[1]) : 0,
+					mem_avail_kb: ma ? int(ma[1]) : 0,
+					loadavg: loadavg,
+					uptime_s: uptime_s
+				},
+				storage: {
+					pool: st_pool,
+					ssd: st_ssd,
+					hdd: st_hdd
+				},
+				telemetry: {
+					timestamp_ms: ts_ms,
+					cpu: read_cpu_stat(),
+					disks: {
+						ssd: st_ssd.mounted ? read_diskstats_for_dev(st_ssd.device) : null,
+						hdd: st_hdd.mounted ? read_diskstats_for_dev(st_hdd.device) : null
+					},
+					net: read_net_dev_counters(),
+					summary: {
+						cameras_total: cams_total,
+						cameras_online: cams_online,
+						cameras_recording: cams_recording,
+						streams_total: length(paths),
+						streams_online: streams_online,
+						streams_recording: streams_recording,
+						active_viewers: active_viewers
+					}
+				}
+			};
+		}
+	},
+
+	service_action: {
+		args: { action: 'string' },
+		call: function(req) {
+			let act = req.args.action;
+			if (act == 'start') return run_cmd('/etc/init.d/nvr-mergerfs start; /etc/init.d/mediamtx start');
+			if (act == 'stop') return run_cmd('/etc/init.d/mediamtx stop');
+			if (act == 'restart') return run_cmd('/etc/init.d/mediamtx stop; /etc/init.d/nvr-mergerfs restart; /etc/init.d/mediamtx start');
+			if (act == 'pool_mount') return run_cmd('/etc/init.d/nvr-mergerfs restart && /etc/init.d/mediamtx restart');
+			if (act == 'pool_umount') return run_cmd('/etc/init.d/mediamtx stop; /etc/init.d/nvr-mergerfs stop');
+			if (act == 'run_tier') return run_cmd('FORCE=1 /usr/sbin/nvr-tier-mover.sh');
+			if (act == 'run_prune') return run_cmd('/usr/sbin/nvr-prune-hdd.sh');
+			if (act == 'rescan_disks') return run_cmd('for h in /sys/class/scsi_host/host*/scan; do echo "- - -" > "$h" 2>/dev/null || true; done; for d in /sys/block/sd*/device/rescan; do echo 1 > "$d" 2>/dev/null || true; done; sleep 1; echo "Rescanned eSATA & USB SCSI buses."');
+			return { code: 1, output: 'Unknown action: ' + sprintf('%s', act) };
+		}
+	},
+
+	list_camlan_clients: {
+		call: function() {
+			run_cmd('/usr/sbin/cctv-onboard-reaper.sh');
+			let cfg = get_mounts();
+			let by_ip = {};
+
+			let lease_txt = readfile('/tmp/dhcp.leases') || '';
+			for (let line in split(trim(lease_txt), '\n')) {
+				if (!line) continue;
+				let cols = split(line, /\s+/);
+				if (length(cols) < 4) continue;
+				let ip = cols[2];
+				if (!valid_camlan_ip(ip)) continue;
+				by_ip[ip] = {
+					ip: ip,
+					mac: lc(cols[1]),
+					hostname: (cols[3] && cols[3] != '*') ? cols[3] : '',
+					source: 'DHCP',
+					state: 'LEASED',
+					static_lease: false,
+					static_name: ''
+				};
+			}
+
+			let neigh = run_cmd('ip -4 neigh show dev br-camlan');
+			if (neigh.code == 0) {
+				for (let line in split(trim(neigh.output), '\n')) {
+					if (!line) continue;
+					let cols = split(line, /\s+/);
+					let ip = cols[0] || '';
+					if (!valid_camlan_ip(ip)) continue;
+					let mac = '';
+					let state = cols[length(cols) - 1] || '';
+					for (let k = 1; k < length(cols) - 1; k++) {
+						if (cols[k] == 'lladdr') {
+							mac = lc(cols[k + 1] || '');
+							break;
+						}
+					}
+					if (state == 'FAILED' && !by_ip[ip]) continue;
+					if (!by_ip[ip]) {
+						by_ip[ip] = {
+							ip: ip,
+							mac: mac,
+							hostname: '',
+							source: 'ARP (Static IP)',
+							state: state,
+							static_lease: false,
+							static_name: ''
+						};
+					} else {
+						if (mac && !by_ip[ip].mac) by_ip[ip].mac = mac;
+						if (state) by_ip[ip].state = state;
+					}
+				}
+			}
+
+			let u = cursor();
+			let static_macs = {};
+			let dhcp_all = u.get_all('dhcp') || {};
+			for (let sname, sec in dhcp_all) {
+				if (sec['.type'] != 'host') continue;
+				if (substr(sname, 0, 14) == 'cctv_onboard_h') continue;
+				let ip = sec.ip || '';
+				let mac = lc(type(sec.mac) == 'array' ? (sec.mac[0] || '') : (sec.mac || ''));
+				if (mac) static_macs[mac] = true;
+				if (!valid_camlan_ip(ip)) continue;
+				if (!by_ip[ip]) {
+					by_ip[ip] = {
+						ip: ip,
+						mac: mac,
+						hostname: sec.name || '',
+						source: 'Static Reservation',
+						state: 'OFFLINE',
+						static_lease: true,
+						static_name: sec.name || ''
+					};
+				} else {
+					by_ip[ip].static_lease = true;
+					by_ip[ip].static_name = sec.name || '';
+					if (!by_ip[ip].hostname && sec.name) by_ip[ip].hostname = sec.name;
+					if (!by_ip[ip].mac && mac) by_ip[ip].mac = mac;
+				}
+			}
+
+			let fw_all = u.get_all('firewall') || {};
+			let proxies = list_nginx_cam_proxies();
+			let camlan_forward_ok = true;
+			let camlan_zone_found = false;
+			for (let sname, sec in fw_all) {
+				if (sec['.type'] == 'zone' && sec.name == 'camlan') {
+					camlan_zone_found = true;
+					if (sec.forward == 'ACCEPT') camlan_forward_ok = false;
+				}
+				if (sec['.type'] == 'forwarding' && sec.src == 'camlan') {
+					camlan_forward_ok = false;
+				}
+				if (sec['.type'] == 'redirect' && substr(sname, 0, 14) == 'cctv_camproxy_') {
+					push(proxies, {
+						section: sname,
+						name: sec.name || sname,
+						ext_port: int(sec.src_dport || '0'),
+						dest_ip: sec.dest_ip || '',
+						dest_port: int(sec.dest_port || '80')
+					});
+				}
+			}
+
+			let nvr_all = u.get_all('cctv_nvr') || {};
+			let cams = [];
+			for (let sname, sec in nvr_all) {
+				if (sec['.type'] != 'camera') continue;
+				push(cams, {
+					section: sname,
+					name: sec.name || sname,
+					source: sec.source || '',
+					enabled: (sec.enabled == '1'),
+					record: (sec.record == '1'),
+					cam_type: sec.cam_type || '',
+					cam_ip: sec.cam_ip || '',
+					managed: (sec.cam_managed == '1'),
+					webui_locked: (sec.cam_webui_locked == '1')
+				});
+			}
+
+			let wl_all = u.get_all('wireless') || {};
+			let wifi = { exists: false, enabled: false, ssid: 'CCTV-CamNet', key: '', channel: 'auto', network: 'camlan', device: 'radio0', iface_sec: '' };
+			for (let sname, sec in wl_all) {
+				if (sec['.type'] == 'wifi-iface') {
+					let dev = sec.device || 'radio0';
+					let dev_sec = wl_all[dev] || {};
+					wifi = {
+						exists: true,
+						iface_sec: sname,
+						device: dev,
+						enabled: (sec.disabled != '1' && dev_sec.disabled != '1'),
+						ssid: sec.ssid || 'CCTV-CamNet',
+						key: sec.key || '',
+						channel: dev_sec.channel || 'auto',
+						network: sec.network || ''
+					};
+					break;
+				}
+			}
+			u.unload();
+
+			let onboarding = [];
+			let ob_entries = lsdir('/tmp/cctv_onboard') || [];
+			let now = time();
+			for (let fn in ob_entries) {
+				if (!match(fn, /\.meta$/)) continue;
+				let txt = trim(readfile('/tmp/cctv_onboard/' + fn) || '');
+				let parts = split(txt, '|');
+				if (length(parts) >= 3) {
+					let exp = int(parts[2] || '0');
+					if (exp > now) {
+						push(onboarding, {
+							ip: parts[0],
+							mac: parts[1] || '',
+							expires_at: exp,
+							remaining_sec: exp - now
+						});
+					}
+				}
+			}
+
+			let new_devices = [];
+			let new_entries = lsdir('/tmp/camlan_new') || [];
+			for (let fn in new_entries) {
+				if (!match(fn, /\.txt$/)) continue;
+				let txt = trim(readfile('/tmp/camlan_new/' + fn) || '');
+				let parts = split(txt, '|');
+				if (length(parts) < 2) continue;
+				let mac = lc(parts[0]);
+				let ip = parts[1];
+				let hname = parts[2] || '';
+				let seen = int(parts[3] || '0');
+				let already = !!static_macs[mac];
+				if (!already) {
+					for (let cm in cams) {
+						if (cm.enabled && source_has_ip(cm.source, ip)) { already = true; break; }
+					}
+				}
+				if (!already && valid_camlan_ip(ip)) {
+					push(new_devices, { mac: mac, ip: ip, hostname: hname, seen_at: seen });
+				}
+			}
+
+			let clients = [];
+			for (let ip, c in by_ip) {
+				let matched_cams = [];
+				let managed_section = '';
+				let webui_locked = false;
+				let cam_type = '';
+				for (let cm in cams) {
+					if (source_has_ip(cm.source, ip) || cm.cam_ip == ip) {
+						push(matched_cams, cm.name);
+						if (!managed_section && (cm.cam_type == 'cctv_sd' || cm.managed)) {
+							managed_section = cm.section;
+							webui_locked = !!cm.webui_locked;
+							cam_type = cm.cam_type || 'cctv_sd';
+						}
+					}
+				}
+				c.cameras = matched_cams;
+				c.managed_section = managed_section;
+				c.webui_locked = webui_locked;
+				c.cam_type = cam_type;
+				push(clients, c);
+			}
+			sort(clients, (a, b) => (a.ip < b.ip ? -1 : (a.ip > b.ip ? 1 : 0)));
+
+			return {
+				home_lan_ips: get_iface_ipv4s('wan'),
+				camlan_ips: get_iface_ipv4s('br-camlan'),
+				isolated: (camlan_zone_found && camlan_forward_ok),
+				rtsp_port: cfg.rtsp_port,
+				webrtc_port: cfg.webrtc_port,
+				wifi: wifi,
+				clients: clients,
+				proxies: proxies,
+				cameras: cams,
+				new_devices: new_devices,
+				onboarding: onboarding
+			};
+		}
+	},
+
+	cctv_sd_detect: {
+		args: { ip: 'string' },
+		call: function(req) {
+			let ip = trim(req.args.ip || '');
+			if (!valid_camlan_ip(ip)) return { code: 1, detected: false, output: 'Invalid Camera LAN IP.' };
+			let d = detect_cctv_sd_camera(ip);
+			d.code = 0;
+			return d;
+		}
+	},
+
+	cctv_sd_adopt: {
+		args: {
+			name: 'string',
+			ip: 'string',
+			mac: 'string',
+			static_ip: 'string',
+			cur_user: 'string',
+			cur_pass: 'string',
+			lock_webui: true,
+			record: true,
+			storage: 'string'
+		},
+		call: function(req) {
+			let cfg = get_mounts();
+			let name = replace(trim(req.args.name || ''), /[^A-Za-z0-9_-]/g, '');
+			let ip = trim(req.args.ip || '');
+			let mac = lc(trim(req.args.mac || ''));
+			let static_ip = trim(req.args.static_ip || '');
+			let cur_user = trim(req.args.cur_user || 'admin');
+			let cur_pass = req.args.cur_pass || '';
+			let lock_webui = (req.args.lock_webui !== false);
+			let rec = req.args.record ? '1' : '0';
+			let storage = req.args.storage || 'pool';
+
+			if (length(name) == 0 || length(name) > 28) {
+				return { code: 1, output: 'Camera name must be 1-28 alphanumeric/underscore/dash characters (e.g. cam1).' };
+			}
+			if (!valid_camlan_ip(ip)) {
+				return { code: 1, output: 'Camera IP must be inside isolated Camera LAN (10.10.20.2 - 10.10.20.254).' };
+			}
+			if (storage != 'pool' && storage != 'ssd' && storage != 'hdd') storage = 'pool';
+
+			// Home LAN display address shown on the camera's locked "Adopted" splash page
+			let home_ips = get_iface_ipv4s('wan');
+			let nvr_host = 'CCTV-NVR';
+			for (let hip in home_ips) {
+				let bare = replace(hip, /\/\d+$/, '');
+				if (bare != '192.168.199.1') { nvr_host = bare; break; }
+			}
+			let tz = trim(readfile('/etc/TZ') || 'UTC0');
+			let mgmt_pass = substr(hexenc(rand_bytes(16)), 0, 24);
+
+			let webui_locked = false;
+			let adopt_note = '';
+			let hd_path = '/live/HD';
+			let sd_path = '/live/profile.0';
+
+			if (lock_webui) {
+				let form = form_encode_obj({
+					nvr_host: nvr_host,
+					nvr_ip: '10.10.20.1',
+					admin_user: 'admin',
+					admin_pass: mgmt_pass,
+					name: name,
+					ntp: '10.10.20.1',
+					tz: tz,
+					disable_mediad: '1'
+				});
+				let r = cctv_sd_http('POST', ip, '/api/adopt', form, cur_user, cur_pass, 4000);
+				if (r.status == 200) {
+					webui_locked = true;
+					adopt_note = `Camera Web UI disabled & locked to NVR (${nvr_host}).`;
+					if (r.json && r.json.streams) {
+						if (r.json.streams.hd && match(r.json.streams.hd, /^\//)) hd_path = r.json.streams.hd;
+						if (r.json.streams.sd && match(r.json.streams.sd, /^\//)) sd_path = r.json.streams.sd;
+					}
+				} else if (r.status == 409) {
+					return {
+						code: 1,
+						output: 'This camera is already adopted by another NVR (HTTP 409). Hold its physical Reset button for 10 seconds to factory-reset and release it.'
+					};
+				} else if (r.status == 401) {
+					return {
+						code: 1,
+						output: 'Authentication failed (HTTP 401). Enter the camera\'s current password to adopt it.'
+					};
+				} else if (r.status == 404) {
+					// Graceful fallback for cctv-sd v0.8/v0.9 before /api/adopt patch is installed
+					let cform = form_encode_obj({
+						name: name,
+						ntp: '10.10.20.1',
+						tz: tz,
+						admin_user: 'admin',
+						admin_pass: mgmt_pass
+					});
+					let rc = cctv_sd_http('POST', ip, '/api/config', cform, cur_user, cur_pass, 4000);
+					if (rc.status == 401) {
+						return { code: 1, output: 'Camera requires its current password (HTTP 401).' };
+					} else if (rc.status != 200) {
+						return { code: 1, output: `Camera did not accept /api/config (HTTP ${rc.status}): ${rc.body}` };
+					}
+					webui_locked = false;
+					adopt_note = 'Adopted into NVR (camera firmware does not have /api/adopt yet — once upgraded, click "Lock Camera WebUI" in Manage Camera).';
+				} else {
+					return { code: 1, output: `Could not reach camera /api/adopt (HTTP ${r.status}): ${r.body || 'timeout'}` };
+				}
+			} else {
+				// Adopt into NVR management without locking local WebUI
+				mgmt_pass = cur_pass;
+				adopt_note = 'Adopted into NVR without locking camera Web UI.';
+			}
+
+			// Pin permanent static DHCP lease on camlan if MAC provided
+			if (mac && static_ip && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) && valid_camlan_ip(static_ip)) {
+				let hsec = 'camhost_' + replace(mac, /:/g, '');
+				run_cmd(`uci set dhcp.${hsec}=host`);
+				run_cmd(`uci set dhcp.${hsec}.name=${sh_quote(name)}`);
+				run_cmd(`uci set dhcp.${hsec}.mac=${sh_quote(mac)}`);
+				run_cmd(`uci set dhcp.${hsec}.ip=${sh_quote(static_ip)}`);
+				run_cmd(`uci set dhcp.${hsec}.dns='0'`);
+				run_cmd('uci commit dhcp');
+				run_cmd('/etc/init.d/dnsmasq reload');
+				unlink('/tmp/camlan_new/' + replace(mac, /:/g, '') + '.txt');
+			} else if (mac && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) {
+				unlink('/tmp/camlan_new/' + replace(mac, /:/g, '') + '.txt');
+			}
+
+			// Configure MediaMTX main HD (/live/HD) + sub SD (/live/profile.0) with NVR-managed creds
+			let auth_prefix = mgmt_pass ? `admin:${url_encode_cred(mgmt_pass)}@` : '';
+			let main_src = `rtsp://${auth_prefix}${ip}:554${hd_path}`;
+			let sub_src = `rtsp://${auth_prefix}${ip}:554${sd_path}`;
+			let sub_name = name + '_sub';
+
+			run_cmd(`uci set cctv_nvr.${name}=camera`);
+			run_cmd(`uci set cctv_nvr.${name}.enabled='1'`);
+			run_cmd(`uci set cctv_nvr.${name}.name=${sh_quote(name)}`);
+			run_cmd(`uci set cctv_nvr.${name}.source=${sh_quote(main_src)}`);
+			run_cmd(`uci set cctv_nvr.${name}.transport='tcp'`);
+			run_cmd(`uci set cctv_nvr.${name}.record=${rec}`);
+			run_cmd(`uci set cctv_nvr.${name}.storage=${sh_quote(storage)}`);
+			run_cmd(`uci set cctv_nvr.${name}.segment='10m'`);
+			run_cmd(`uci set cctv_nvr.${name}.delete_after='0s'`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_type='cctv_sd'`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_ip=${sh_quote(ip)}`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_user='admin'`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_pass=${sh_quote(mgmt_pass)}`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_managed='1'`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_webui_locked=${webui_locked ? '1' : '0'}`);
+
+			run_cmd(`uci set cctv_nvr.${sub_name}=camera`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.enabled='1'`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.name=${sh_quote(sub_name)}`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.source=${sh_quote(sub_src)}`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.transport='tcp'`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.record='0'`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.storage=${sh_quote(storage)}`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.segment='10m'`);
+			run_cmd(`uci set cctv_nvr.${sub_name}.delete_after='0s'`);
+
+			run_cmd('uci commit cctv_nvr');
+			run_cmd('chmod 0600 /etc/config/cctv_nvr');
+			let mr = run_cmd('/etc/init.d/mediamtx restart');
+			let port_suf = (cfg.rtsp_port == '554') ? '' : (':' + cfg.rtsp_port);
+
+			return {
+				code: mr.code,
+				name: name,
+				sub_name: sub_name,
+				webui_locked: webui_locked,
+				rtsp_port: cfg.rtsp_port,
+				webrtc_port: cfg.webrtc_port,
+				output: `${adopt_note} Home LAN RTSP: rtsp://<NVR-IP>${port_suf}/${name} (Sub: /${sub_name})`
+			};
+		}
+	},
+
+	cctv_sd_status: {
+		args: { section: 'string' },
+		call: function(req) {
+			let cam = load_managed_cam(req.args.section || '');
+			if (!cam) return { code: 1, output: 'Managed camera section not found.' };
+			let st = cctv_sd_http('GET', cam.ip, '/api/status', '', cam.user, cam.pass, 3000);
+			if (st.status != 200) {
+				return { code: 1, ip: cam.ip, status_code: st.status, output: `Camera ${cam.ip} unreachable or auth error (HTTP ${st.status}).` };
+			}
+			let cf = cctv_sd_http('GET', cam.ip, '/api/config', '', cam.user, cam.pass, 3000);
+			let db = cctv_sd_http('GET', cam.ip, '/api/debug', '', cam.user, cam.pass, 3000);
+			let ai = cctv_sd_http('GET', cam.ip, '/api/adopt/info', '', '', '', 1500);
+			let webui_locked = cam.webui_locked;
+			if (ai.status == 200 && ai.json && ai.json.managed != null) {
+				webui_locked = !!ai.json.managed;
+			}
+			return {
+				code: 0,
+				section: cam.section,
+				name: cam.name,
+				ip: cam.ip,
+				webui_locked: webui_locked,
+				supports_adopt: (ai.status == 200 && !!ai.json),
+				adopt_info: ai.json || null,
+				status: st.json || {},
+				config: cf.json || {},
+				debug: db.json ? {
+					wifi_rssi_dbm: db.json.wifi_rssi_dbm,
+					wifi_linkspeed_mbps: db.json.wifi_linkspeed_mbps,
+					wifi_quality: db.json.wifi_quality,
+					watchdog: db.json.watchdog,
+					router_ping: db.json.router_ping,
+					mem_free_kb: db.json.mem_free_kb,
+					uptime_s: db.json.uptime_s
+				} : {}
+			};
+		}
+	},
+
+	cctv_sd_talk_token: {
+		args: { section: 'string' },
+		call: function(req) {
+			let cam = load_managed_cam(req.args.section || '');
+			if (!cam) return { code: 1, output: 'Managed camera not found.' };
+
+			// 1. Mint single-use 60s HMAC talk token from camera (Digest auth via stored NVR credentials)
+			let r = cctv_sd_http('GET', cam.ip, '/api/media/token', '', cam.user, cam.pass, 3000);
+			if (r.status != 200 || !r.json || !r.json.tokens || !r.json.tokens.talk) {
+				let reason = (r.json && (r.json.error || r.json.msg))
+					? (r.json.error || r.json.msg)
+					: (r.status == 404
+						? 'Camera firmware does not expose /api/media/token (cctv-mediad required).'
+						: `Camera talk token failed (HTTP ${r.status}). Ensure mediad is enabled & camera password is set.`);
+				return { code: 1, http_status: r.status, output: reason };
+			}
+
+			let ws_port = int(r.json.ws_port || 8081);
+			let sec_id = replace(cam.section, /[^A-Za-z0-9_-]/g, '');
+			let ws_path = `/talk/${sec_id}`;
+
+			// 2. Ensure Nginx WebSocket proxy block exists for /talk/<section> -> http://<cam_ip>:<ws_port>/ws/talk
+			let talk_dir = '/etc/nginx/cam_talk';
+			mkdir(talk_dir, 0755);
+			let conf_path = `${talk_dir}/${sec_id}.conf`;
+			let desired = `# CAM_TALK|${sec_id}|${cam.ip}|${ws_port}\n` +
+				`location = ${ws_path} {\n` +
+				`	proxy_pass http://${cam.ip}:${ws_port}/ws/talk;\n` +
+				`	proxy_http_version 1.1;\n` +
+				`	proxy_set_header Upgrade $http_upgrade;\n` +
+				`	proxy_set_header Connection $connection_upgrade;\n` +
+				`	proxy_set_header Host ${cam.ip}:${ws_port};\n` +
+				`	proxy_set_header Origin http://${cam.ip};\n` +
+				`	proxy_read_timeout 360s;\n` +
+				`	proxy_send_timeout 360s;\n` +
+				`	proxy_buffering off;\n` +
+				`}\n`;
+
+			let cur = readfile(conf_path) || '';
+			if (cur != desired) {
+				writefile(conf_path, desired);
+				let chk = run_cmd('nginx -t -c /etc/nginx/nginx.conf');
+				if (chk.code != 0) {
+					unlink(conf_path);
+					return { code: 1, output: 'Nginx talk proxy config error: ' + chk.output };
+				}
+				run_cmd('/etc/init.d/nginx running && nginx -s reload || /etc/init.d/nginx start');
+			}
+
+			return {
+				code: 0,
+				ws_path: ws_path,
+				token: r.json.tokens.talk,
+				ws_port: ws_port,
+				output: 'Talkback token ready.'
+			};
+		}
+	},
+
+	cctv_sd_ptz: {
+		args: { section: 'string', action: 'string', speed: 0.0 },
+		call: function(req) {
+			let cam = load_managed_cam(req.args.section || '');
+			if (!cam) return { code: 1, output: 'Managed camera not found.' };
+			let act = trim(req.args.action || '');
+			let sp = req.args.speed || 0.6;
+			if (sp <= 0 || sp > 1) sp = 0.6;
+
+			let r;
+			if (act == 'left' || act == 'right' || act == 'up' || act == 'down' || act == 'stop' || act == 'home') {
+				r = cctv_sd_http('POST', cam.ip, '/api/ptz',
+					form_encode_obj({ move: act, speed: sprintf('%.2f', sp) }),
+					cam.user, cam.pass, 3000);
+			} else if (act == 'calibrate') {
+				r = cctv_sd_http('POST', cam.ip, '/api/ptz/calibrate', 'action=start', cam.user, cam.pass, 3000);
+			} else if (act == 'calibrate_abort') {
+				r = cctv_sd_http('POST', cam.ip, '/api/ptz/calibrate', 'action=abort', cam.user, cam.pass, 3000);
+			} else if (act == 'reboot') {
+				r = cctv_sd_http('POST', cam.ip, '/api/reboot', '', cam.user, cam.pass, 3000);
+			} else {
+				return { code: 1, output: 'Unknown PTZ/control action.' };
+			}
+			return {
+				code: (r.status == 200) ? 0 : 1,
+				http_status: r.status,
+				json: r.json,
+				output: (r.json && (r.json.msg || r.json.error)) ? (r.json.msg || r.json.error) : (r.status == 200 ? `OK (${act})` : `HTTP ${r.status}`)
+			};
+		}
+	},
+
+	cctv_sd_set_config: {
+		args: { section: 'string', params: {} },
+		call: function(req) {
+			let cam = load_managed_cam(req.args.section || '');
+			if (!cam) return { code: 1, output: 'Managed camera not found.' };
+			let p = req.args.params || {};
+
+			// Special action: Lock Camera WebUI on a previously adopted camera after camera firmware upgrade
+			if (p.lock_webui) {
+				let home_ips = get_iface_ipv4s('wan');
+				let nvr_host = 'CCTV-NVR';
+				for (let hip in home_ips) {
+					let bare = replace(hip, /\/\d+$/, '');
+					if (bare != '192.168.199.1') { nvr_host = bare; break; }
+				}
+				let pw = cam.pass || substr(hexenc(rand_bytes(16)), 0, 24);
+				let form = form_encode_obj({
+					nvr_host: nvr_host,
+					nvr_ip: '10.10.20.1',
+					admin_user: cam.user || 'admin',
+					admin_pass: pw,
+					disable_mediad: '1'
+				});
+				let r = cctv_sd_http('POST', cam.ip, '/api/adopt', form, cam.user, cam.pass, 4000);
+				if (r.status == 200) {
+					run_cmd(`uci set cctv_nvr.${cam.section}.cam_pass=${sh_quote(pw)}`);
+					run_cmd(`uci set cctv_nvr.${cam.section}.cam_webui_locked='1'`);
+					run_cmd('uci commit cctv_nvr && chmod 0600 /etc/config/cctv_nvr');
+					return { code: 0, output: `Camera Web UI is now locked (displays "Adopted by ${nvr_host}").` };
+				}
+				return {
+					code: 1,
+					output: (r.status == 404)
+						? 'Camera firmware does not yet implement POST /api/adopt (HTTP 404). Update C:\\cctv-1 onvifd first.'
+						: `Lock WebUI failed (HTTP ${r.status}): ${r.body}`
+				};
+			}
+
+			let allowed = ['name', 'label', 'tz', 'ntp', 'tracking', 'highlight', 'led', 'pan_invert', 'tilt_invert', 'ptz_calibrate'];
+			let clean = {};
+			for (let k in allowed) {
+				if (p[k] != null) clean[k] = p[k];
+			}
+			let body = form_encode_obj(clean);
+			if (length(body) == 0) return { code: 1, output: 'No valid settings supplied.' };
+			let r = cctv_sd_http('POST', cam.ip, '/api/config', body, cam.user, cam.pass, 4000);
+			return {
+				code: (r.status == 200) ? 0 : 1,
+				http_status: r.status,
+				json: r.json,
+				output: (r.json && (r.json.msg || r.json.error))
+					? (r.json.msg || r.json.error)
+					: (r.status == 200 ? 'Camera settings saved.' : `HTTP ${r.status}: ${r.body}`)
+			};
+		}
+	},
+
+	cctv_sd_unadopt: {
+		args: { section: 'string', clear_auth: true, remove_from_nvr: true },
+		call: function(req) {
+			let cam = load_managed_cam(req.args.section || '');
+			if (!cam) return { code: 1, output: 'Managed camera not found.' };
+			let clear_auth = !!req.args.clear_auth;
+			let remove_nvr = !!req.args.remove_from_nvr;
+
+			let r = cctv_sd_http('POST', cam.ip, '/api/unadopt',
+				form_encode_obj({ clear_auth: clear_auth ? '1' : '0' }),
+				cam.user, cam.pass, 4000);
+			let note = '';
+			if (r.status == 200) {
+				note = 'Camera unadopted — local camera Web UI is now re-enabled.';
+			} else if (r.status == 404) {
+				if (clear_auth) {
+					cctv_sd_http('POST', cam.ip, '/api/config', 'clear_auth=1', cam.user, cam.pass, 4000);
+				}
+				note = 'Released from NVR management (camera firmware did not have /api/unadopt).';
+			} else {
+				note = `Camera did not respond cleanly to /api/unadopt (HTTP ${r.status}); cleared NVR managed flag locally.`;
+			}
+
+			if (remove_nvr) {
+				run_cmd(`uci -q delete cctv_nvr.${cam.section}`);
+				run_cmd(`uci -q delete cctv_nvr.${cam.section}_sub`);
+				run_cmd('uci commit cctv_nvr');
+				run_cmd('/etc/init.d/mediamtx restart');
+				note += ` Removed "${cam.name}" from MediaMTX.`;
+			} else {
+				run_cmd(`uci set cctv_nvr.${cam.section}.cam_managed='0'`);
+				run_cmd(`uci set cctv_nvr.${cam.section}.cam_webui_locked='0'`);
+				run_cmd('uci commit cctv_nvr');
+			}
+			return { code: 0, output: note };
+		}
+	},
+
+	discover_onvif: {
+		call: function() {
+			let s = socket.create(socket.AF_INET, socket.SOCK_DGRAM);
+			if (!s) return { code: 1, devices: [], output: 'Failed to create UDP socket.' };
+			s.setopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, true);
+			s.setopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 'br-camlan');
+			s.bind({ family: socket.AF_INET, address: '0.0.0.0', port: 0 });
+
+			let probes = [
+				'<?xml version="1.0" encoding="utf-8"?>' +
+				'<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" ' +
+				'xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" ' +
+				'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" ' +
+				'xmlns:dn="http://www.onvif.org/ver10/network/wsdl">' +
+				`<e:Header><w:MessageID>uuid:${rand_uuid()}</w:MessageID>` +
+				'<w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>' +
+				'<w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header>' +
+				'<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>',
+
+				'<?xml version="1.0" encoding="utf-8"?>' +
+				'<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" ' +
+				'xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" ' +
+				'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" ' +
+				'xmlns:tds="http://www.onvif.org/ver10/device/wsdl">' +
+				`<e:Header><w:MessageID>uuid:${rand_uuid()}</w:MessageID>` +
+				'<w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>' +
+				'<w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header>' +
+				'<e:Body><d:Probe><d:Types>tds:Device</d:Types></d:Probe></e:Body></e:Envelope>'
+			];
+
+			for (let px in probes) {
+				s.send(px, 0, { family: socket.AF_INET, address: '239.255.255.250', port: 3702 });
+			}
+
+			let mac_map = get_camlan_mac_map();
+			let found = {};
+			let t0 = clock()[0] * 1000 + int(clock()[1] / 1000000);
+			let deadline = t0 + 2200;
+
+			while (true) {
+				let now_ms = clock()[0] * 1000 + int(clock()[1] / 1000000);
+				let rem = deadline - now_ms;
+				if (rem <= 0) break;
+				let ev = socket.poll(rem, [s, socket.POLLIN]);
+				if (!ev || length(ev) == 0 || !(ev[0][1] & socket.POLLIN)) break;
+				let msg = s.recvmsg(8192);
+				if (!msg || !msg.data) continue;
+				let xml = msg.data;
+				let src_ip = (msg.address && msg.address.address) ? msg.address.address : '';
+
+				let xm = match(xml, /<[A-Za-z0-9_-]*:?XAddrs[^>]*>([^<]+)<\/[A-Za-z0-9_-]*:?XAddrs>/);
+				let xaddr = '';
+				if (xm) {
+					for (let tok in split(trim(xm[1]), /\s+/)) {
+						if (match(tok, /^http:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+							xaddr = tok;
+							break;
+						}
+					}
+					if (!xaddr) xaddr = split(trim(xm[1]), /\s+/)[0] || '';
+				}
+				if (!src_ip && xaddr) {
+					let im = match(xaddr, /^http:\/\/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+					if (im) src_ip = im[1];
+				}
+				if (!src_ip) continue;
+
+				let sm = match(xml, /<[A-Za-z0-9_-]*:?Scopes[^>]*>([^<]+)<\/[A-Za-z0-9_-]*:?Scopes>/);
+				let scopes = sm ? trim(sm[1]) : '';
+				let model = '';
+				let hw_m = match(scopes, /onvif:\/\/www\.onvif\.org\/hardware\/([^\s]+)/i);
+				let nm_m = match(scopes, /onvif:\/\/www\.onvif\.org\/name\/([^\s]+)/i);
+				if (hw_m) model = replace(hw_m[1], /%20/g, ' ');
+				else if (nm_m) model = replace(nm_m[1], /%20/g, ' ');
+
+				let mac = mac_map[src_ip] || '';
+				if (!mac) {
+					let mm = match(scopes, /([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/);
+					if (mm) mac = lc(replace(mm[0], /-/g, ':'));
+				}
+
+				if (!found[src_ip] || (!found[src_ip].xaddr && xaddr)) {
+					found[src_ip] = {
+						ip: src_ip,
+						xaddr: xaddr,
+						model: model || 'ONVIF Camera',
+						scopes: scopes,
+						mac: mac
+					};
+				}
+			}
+			s.close();
+
+			let devices = [];
+			for (let k, v in found) {
+				// Fast check if this ONVIF camera is a cctv-sd managed-capable camera
+				let sd = detect_cctv_sd_camera(v.ip);
+				v.is_cctv_sd = !!sd.detected;
+				v.supports_adopt = !!sd.supports_adopt;
+				if (sd.detected && sd.info && sd.info.firmware) {
+					v.model = sd.info.model ? `${sd.info.model} (${sd.info.firmware})` : sd.info.firmware;
+				}
+				push(devices, v);
+			}
+			sort(devices, (a, b) => (a.ip < b.ip ? -1 : 1));
+			return { code: 0, devices: devices, count: length(devices) };
+		}
+	},
+
+	probe_camera: {
+		args: { ip: 'string', user: 'string', pass: 'string', xaddr: 'string', sync_ntp: true },
+		call: function(req) {
+			let ip = trim(req.args.ip || '');
+			let user = trim(req.args.user || '');
+			let pass = req.args.pass || '';
+			let xaddr = trim(req.args.xaddr || '');
+			let sync_ntp = !!req.args.sync_ntp;
+
+			if (!valid_camlan_ip(ip)) {
+				return { code: 1, streams: [], output: 'Target IP must be inside isolated Camera LAN (10.10.20.2 - 10.10.20.254).' };
+			}
+
+			let streams = [];
+			let notes = [];
+			let ntp_synced = false;
+
+			// Step 0: Check if this is a cctv-sd (C:\cctv-1) camera -> auto-pick /live/HD (Main) + /live/profile.0 (Sub)
+			let sd = detect_cctv_sd_camera(ip);
+			if (sd.detected) {
+				let hd_p = (sd.info && sd.info.rtsp_hd) ? sd.info.rtsp_hd : '/live/HD';
+				let sd_p = (sd.info && sd.info.rtsp_sd) ? sd.info.rtsp_sd : '/live/profile.0';
+				let auth = user ? (url_encode_cred(user) + (pass ? ':' + url_encode_cred(pass) : '') + '@') : '';
+				let hd_url = `rtsp://${auth}${ip}:554${hd_p}`;
+				let sd_url = `rtsp://${auth}${ip}:554${sd_p}`;
+				let hinfo = ffprobe_stream(hd_url);
+				push(streams, {
+					label: 'Main HD Stream (cctv-sd)',
+					profile: hd_p,
+					rtsp_url: hd_url,
+					method: 'cctv-sd',
+					codec: hinfo ? hinfo.codec : 'h264',
+					width: (hinfo && hinfo.width > 0) ? hinfo.width : 2560,
+					height: (hinfo && hinfo.height > 0) ? hinfo.height : 1920,
+					fps: (hinfo && hinfo.fps) ? hinfo.fps : '20 fps'
+				});
+				let sinfo = ffprobe_stream(sd_url);
+				push(streams, {
+					label: 'Sub SD Stream (cctv-sd)',
+					profile: sd_p,
+					rtsp_url: sd_url,
+					method: 'cctv-sd',
+					codec: sinfo ? sinfo.codec : 'h264',
+					width: (sinfo && sinfo.width > 0) ? sinfo.width : 960,
+					height: (sinfo && sinfo.height > 0) ? sinfo.height : 720,
+					fps: (sinfo && sinfo.fps) ? sinfo.fps : '20 fps'
+				});
+				push(notes, `Detected cctv-sd firmware (${sd.info && sd.info.firmware ? sd.info.firmware : 'SWIFI-SE3KPT'}).`);
+				let snap = ''; // cctv-sd streams H.264 directly; live WebRTC preview starts immediately on adopt
+				return {
+					code: 0,
+					ip: ip,
+					is_cctv_sd: true,
+					supports_adopt: !!sd.supports_adopt,
+					cctv_sd_info: sd.info || {},
+					streams: streams,
+					snapshot_b64: snap,
+					ntp_synced: false,
+					notes: notes,
+					output: `Detected cctv-sd camera (${sd.info && sd.info.firmware ? sd.info.firmware : 'SWIFI-SE3KPT'}) — Main HD (/live/HD) + Sub SD (/live/profile.0) ready!`
+				};
+			}
+
+			// Step 1: Standard ONVIF SOAP (GetCapabilities -> GetProfiles -> GetStreamUri)
+			let candidate_xaddrs = [];
+			if (xaddr && match(xaddr, /^http:\/\//)) push(candidate_xaddrs, xaddr);
+			else {
+				push(candidate_xaddrs, `http://${ip}:80/onvif/device_service`);
+				push(candidate_xaddrs, `http://${ip}:8000/onvif/device_service`);
+				push(candidate_xaddrs, `http://${ip}:8899/onvif/device_service`);
+				push(candidate_xaddrs, `http://${ip}:2020/onvif/device_service`);
+			}
+
+			let working_dev_xaddr = '';
+			let media_xaddr = '';
+			for (let cx in candidate_xaddrs) {
+				let cap = onvif_soap_call(cx,
+					'<tds:GetCapabilities><tds:Category>Media</tds:Category></tds:GetCapabilities>',
+					user, pass);
+				if (cap.status == 200 && length(cap.body) > 50) {
+					working_dev_xaddr = cx;
+					let mtag = match(cap.body, /<[A-Za-z0-9_-]*:?Media[^>]*>/);
+					let sub_cap = mtag ? substr(cap.body, index(cap.body, mtag[0])) : cap.body;
+					let mx = match(sub_cap, /<[A-Za-z0-9_-]*:?XAddr[^>]*>([^<]+)<\/[A-Za-z0-9_-]*:?XAddr>/);
+					media_xaddr = mx ? xml_unescape(trim(mx[1])) : replace(cx, /device_service/, 'media_service');
+					push(notes, `ONVIF device responded at ${cx}`);
+					break;
+				}
+			}
+
+			if (media_xaddr) {
+				let prof_res = onvif_soap_call(media_xaddr, '<trt:GetProfiles/>', user, pass);
+				if (prof_res.status == 200 && length(prof_res.body) > 50) {
+					let tokens = [];
+					let rest = prof_res.body;
+					while (length(tokens) < 3) {
+						let pm = match(rest, /<[A-Za-z0-9_-]*:?Profiles[^>]*[[:space:]]token="([^"]+)"/);
+						if (!pm) break;
+						push(tokens, pm[1]);
+						let idx = index(rest, pm[0]);
+						rest = substr(rest, idx + length(pm[0]));
+					}
+
+					for (let i = 0; i < length(tokens) && length(streams) < 2; i++) {
+						let tok = tokens[i];
+						let uri_body = '<trt:GetStreamUri>' +
+							'<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>' +
+							'<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>' +
+							`<trt:ProfileToken>${xml_escape(tok)}</trt:ProfileToken></trt:GetStreamUri>`;
+						let ur = onvif_soap_call(media_xaddr, uri_body, user, pass);
+						if (ur.status == 200) {
+							let um = match(ur.body, /<[A-Za-z0-9_-]*:?Uri[^>]*>([^<]+)<\/[A-Za-z0-9_-]*:?Uri>/);
+							if (um) {
+								let rtsp = inject_rtsp_creds(xml_unescape(trim(um[1])), user, pass);
+								push(streams, {
+									label: (length(streams) == 0) ? 'Main Stream (ONVIF)' : 'Sub Stream (ONVIF)',
+									profile: tok,
+									rtsp_url: rtsp,
+									method: 'onvif',
+									codec: '',
+									width: 0,
+									height: 0,
+									fps: ''
+								});
+							}
+						}
+					}
+				}
+			}
+
+			if (sync_ntp && working_dev_xaddr) {
+				let ntp_r = onvif_soap_call(working_dev_xaddr,
+					'<tds:SetNTP><tds:FromDHCP>false</tds:FromDHCP>' +
+					'<tds:NTPManual><tt:Type>IPv4</tt:Type><tt:IPv4Address>10.10.20.1</tt:IPv4Address></tds:NTPManual></tds:SetNTP>',
+					user, pass);
+				let tm = gmtime();
+				let dt_r = onvif_soap_call(working_dev_xaddr,
+					'<tds:SetSystemDateAndTime><tds:DateTimeType>NTP</tds:DateTimeType><tds:DaylightSavings>false</tds:DaylightSavings>' +
+					`<tds:UTCDateTime><tt:Time><tt:Hour>${tm.hour}</tt:Hour><tt:Minute>${tm.min}</tt:Minute><tt:Second>${tm.sec}</tt:Second></tt:Time>` +
+					`<tt:Date><tt:Year>${tm.year}</tt:Year><tt:Month>${tm.mon}</tt:Month><tt:Day>${tm.mday}</tt:Day></tt:Date></tds:UTCDateTime></tds:SetSystemDateAndTime>`,
+					user, pass);
+				if (ntp_r.status == 200 || dt_r.status == 200) {
+					ntp_synced = true;
+					push(notes, 'Synced camera NTP clock to router (10.10.20.1).');
+				}
+			}
+
+			if (length(streams) > 0) {
+				let info = ffprobe_stream(streams[0].rtsp_url);
+				if (info) {
+					streams[0].codec = info.codec;
+					streams[0].width = info.width;
+					streams[0].height = info.height;
+					streams[0].fps = info.fps;
+				}
+			} else {
+				push(notes, 'ONVIF returned no stream URL; probing common RTSP paths with ffprobe...');
+				let auth = user ? (url_encode_cred(user) + (pass ? ':' + url_encode_cred(pass) : '') + '@') : '';
+				let candidates = [
+					{ main: '/live/HD', sub: '/live/profile.0', name: 'cctv-sd' },
+					{ main: '/stream1', sub: '/stream2', name: 'TP-Link Tapo / Generic' },
+					{ main: '/h264Preview_01_main', sub: '/h264Preview_01_sub', name: 'Reolink' },
+					{ main: '/Streaming/Channels/101', sub: '/Streaming/Channels/102', name: 'Hikvision' },
+					{ main: '/cam/realmonitor?channel=1&subtype=0', sub: '/cam/realmonitor?channel=1&subtype=1', name: 'Dahua / Amcrest' },
+					{ main: '/live/ch00_0', sub: '/live/ch00_1', name: 'Generic / OpenIPC / Thingino' },
+					{ main: '/onvif1', sub: '/onvif2', name: 'ONVIF / Yi / V380' }
+				];
+				for (let c in candidates) {
+					let url = `rtsp://${auth}${ip}:554${c.main}`;
+					let info = ffprobe_stream(url);
+					if (info) {
+						push(streams, {
+							label: `Main Stream (${c.name})`,
+							profile: c.main,
+							rtsp_url: url,
+							method: 'ffprobe',
+							codec: info.codec,
+							width: info.width,
+							height: info.height,
+							fps: info.fps
+						});
+						let sub_url = `rtsp://${auth}${ip}:554${c.sub}`;
+						let sinfo = ffprobe_stream(sub_url);
+						if (sinfo) {
+							push(streams, {
+								label: `Sub Stream (${c.name})`,
+								profile: c.sub,
+								rtsp_url: sub_url,
+								method: 'ffprobe',
+								codec: sinfo.codec,
+								width: sinfo.width,
+								height: sinfo.height,
+								fps: sinfo.fps
+							});
+						}
+						break;
+					}
+				}
+			}
+
+			let snapshot_b64 = '';
+			if (length(streams) > 0) {
+				snapshot_b64 = grab_snapshot_b64(streams[0].rtsp_url);
+			}
+
+			return {
+				code: (length(streams) > 0) ? 0 : 1,
+				ip: ip,
+				is_cctv_sd: false,
+				supports_adopt: false,
+				streams: streams,
+				snapshot_b64: snapshot_b64,
+				ntp_synced: ntp_synced,
+				notes: notes,
+				output: (length(streams) > 0)
+					? `Detected ${length(streams)} RTSP stream(s) on ${ip}.`
+					: `Could not auto-detect RTSP stream on ${ip}. Verify username/password or enter RTSP path manually.`
+			};
+		}
+	},
+
+	adopt_camera: {
+		args: {
+			name: 'string',
+			mac: 'string',
+			static_ip: 'string',
+			main_source: 'string',
+			sub_source: 'string',
+			transport: 'string',
+			record: true,
+			storage: 'string'
+		},
+		call: function(req) {
+			let cfg = get_mounts();
+			let name = replace(trim(req.args.name || ''), /[^A-Za-z0-9_-]/g, '');
+			let mac = lc(trim(req.args.mac || ''));
+			let static_ip = trim(req.args.static_ip || '');
+			let main_src = trim(req.args.main_source || '');
+			let sub_src = trim(req.args.sub_source || '');
+			let tr = req.args.transport || 'tcp';
+			let storage = req.args.storage || 'pool';
+			let rec = req.args.record ? '1' : '0';
+
+			if (length(name) == 0 || length(name) > 28) {
+				return { code: 1, output: 'Camera name must be 1-28 alphanumeric/underscore/dash characters (e.g. cam1).' };
+			}
+			if (!match(main_src, /^(rtsp|rtsps|rtmp|http|https|srt):\/\/\S+$/)) {
+				return { code: 1, output: 'Main stream source URL must start with rtsp://, rtmp://, http://, or srt://.' };
+			}
+			if (tr != 'tcp' && tr != 'udp' && tr != 'automatic') tr = 'tcp';
+			if (storage != 'pool' && storage != 'ssd' && storage != 'hdd') storage = 'pool';
+
+			let pinned_msg = '';
+			if (mac && static_ip && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) && valid_camlan_ip(static_ip)) {
+				let hsec = 'camhost_' + replace(mac, /:/g, '');
+				run_cmd(`uci set dhcp.${hsec}=host`);
+				run_cmd(`uci set dhcp.${hsec}.name=${sh_quote(name)}`);
+				run_cmd(`uci set dhcp.${hsec}.mac=${sh_quote(mac)}`);
+				run_cmd(`uci set dhcp.${hsec}.ip=${sh_quote(static_ip)}`);
+				run_cmd(`uci set dhcp.${hsec}.dns='0'`);
+				run_cmd('uci commit dhcp');
+				run_cmd('/etc/init.d/dnsmasq reload');
+				pinned_msg = ` Pinned static IP ${static_ip} for MAC ${mac}.`;
+				unlink('/tmp/camlan_new/' + replace(mac, /:/g, '') + '.txt');
+			} else if (mac && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) {
+				unlink('/tmp/camlan_new/' + replace(mac, /:/g, '') + '.txt');
+			}
+
+			run_cmd(`uci set cctv_nvr.${name}=camera`);
+			run_cmd(`uci set cctv_nvr.${name}.enabled='1'`);
+			run_cmd(`uci set cctv_nvr.${name}.name=${sh_quote(name)}`);
+			run_cmd(`uci set cctv_nvr.${name}.source=${sh_quote(main_src)}`);
+			run_cmd(`uci set cctv_nvr.${name}.transport=${sh_quote(tr)}`);
+			run_cmd(`uci set cctv_nvr.${name}.record=${rec}`);
+			run_cmd(`uci set cctv_nvr.${name}.storage=${sh_quote(storage)}`);
+			run_cmd(`uci set cctv_nvr.${name}.segment='10m'`);
+			run_cmd(`uci set cctv_nvr.${name}.delete_after='0s'`);
+
+			let sub_name = '';
+			if (sub_src && match(sub_src, /^(rtsp|rtsps|rtmp|http|https|srt):\/\/\S+$/)) {
+				sub_name = name + '_sub';
+				run_cmd(`uci set cctv_nvr.${sub_name}=camera`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.enabled='1'`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.name=${sh_quote(sub_name)}`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.source=${sh_quote(sub_src)}`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.transport=${sh_quote(tr)}`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.record='0'`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.storage=${sh_quote(storage)}`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.segment='10m'`);
+				run_cmd(`uci set cctv_nvr.${sub_name}.delete_after='0s'`);
+			}
+
+			run_cmd('uci commit cctv_nvr');
+			let r = run_cmd('/etc/init.d/mediamtx restart');
+			let port_suf = (cfg.rtsp_port == '554') ? '' : (':' + cfg.rtsp_port);
+			return {
+				code: r.code,
+				name: name,
+				sub_name: sub_name,
+				rtsp_port: cfg.rtsp_port,
+				webrtc_port: cfg.webrtc_port,
+				output: (r.code == 0)
+					? `Adopted "${name}"!${pinned_msg} Proxied Home LAN RTSP: rtsp://<NVR-IP>${port_suf}/${name}` +
+					  (sub_name ? ` (Sub: /${sub_name})` : '')
+					: r.output
+			};
+		}
+	},
+
+	dismiss_new_device: {
+		args: { mac: 'string' },
+		call: function(req) {
+			let mac = lc(trim(req.args.mac || ''));
+			if (mac == 'all') {
+				for (let fn in (lsdir('/tmp/camlan_new') || [])) {
+					if (match(fn, /\.txt$/)) unlink('/tmp/camlan_new/' + fn);
+				}
+				return { code: 0, output: 'Dismissed all new-camera banners.' };
+			}
+			let key = replace(mac, /[^0-9a-f]/g, '');
+			if (length(key) != 12) return { code: 1, output: 'Invalid MAC address.' };
+			unlink(`/tmp/camlan_new/${key}.txt`);
+			return { code: 0, output: `Dismissed banner for ${mac}.` };
+		}
+	},
+
+	enable_onboarding_window: {
+		args: { ip: 'string', mac: 'string', minutes: 0 },
+		call: function(req) {
+			let ip = trim(req.args.ip || '');
+			let mac = lc(trim(req.args.mac || ''));
+			let mins = int(req.args.minutes || 10);
+			if (!valid_camlan_ip(ip)) {
+				return { code: 1, output: 'IP must be inside isolated Camera LAN (10.10.20.2 - 10.10.20.254).' };
+			}
+			if (mins < 1) mins = 1;
+			if (mins > 30) mins = 30;
+
+			let fw_key = replace(ip, /\./g, '_');
+			let exp = time() + (mins * 60);
+
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}=rule`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.name=${sh_quote('CCTV-Onboard-' + ip)}`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.src='camlan'`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.dest='lan'`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.src_ip=${sh_quote(ip)}`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.proto='all'`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.target='ACCEPT'`);
+			run_cmd(`uci set firewall.cctv_onboard_${fw_key}.enabled='1'`);
+
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}=rule`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.name=${sh_quote('CCTV-Onboard-DNS-' + ip)}`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.src='camlan'`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.src_ip=${sh_quote(ip)}`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.proto='tcp udp'`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.dest_port='53'`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.target='ACCEPT'`);
+			run_cmd(`uci set firewall.cctv_onboard_dns_${fw_key}.enabled='1'`);
+			run_cmd('uci commit firewall');
+
+			let dhcp_key = '';
+			if (mac && match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) {
+				dhcp_key = 'cctv_onboard_h_' + replace(mac, /:/g, '');
+				run_cmd(`uci set dhcp.cctv_onboard_tag=tag`);
+				run_cmd(`uci -q delete dhcp.cctv_onboard_tag.dhcp_option`);
+				run_cmd(`uci add_list dhcp.cctv_onboard_tag.dhcp_option='3,10.10.20.1'`);
+				run_cmd(`uci add_list dhcp.cctv_onboard_tag.dhcp_option='6,10.10.20.1'`);
+				run_cmd(`uci set dhcp.${dhcp_key}=host`);
+				run_cmd(`uci set dhcp.${dhcp_key}.mac=${sh_quote(mac)}`);
+				run_cmd(`uci set dhcp.${dhcp_key}.ip=${sh_quote(ip)}`);
+				run_cmd(`uci set dhcp.${dhcp_key}.tag='cctv_onboard_tag'`);
+				run_cmd('uci commit dhcp');
+				run_cmd('/etc/init.d/dnsmasq reload');
+			}
+
+			mkdir('/tmp/cctv_onboard', 0755);
+			writefile(`/tmp/cctv_onboard/${fw_key}.meta`, `${ip}|${mac}|${exp}|${fw_key}|${dhcp_key}\n`);
+			run_cmd(`mkdir -p /etc/crontabs; touch /etc/crontabs/root; grep -q '# cctv-nvr-onboard$' /etc/crontabs/root || echo '* * * * * /usr/sbin/cctv-onboard-reaper.sh # cctv-nvr-onboard' >> /etc/crontabs/root; /etc/init.d/cron reload`);
+
+			let r = run_cmd('/etc/init.d/firewall reload');
+			return {
+				code: r.code,
+				ip: ip,
+				expires_at: exp,
+				output: (r.code == 0)
+					? `Opened ${mins}-minute Internet onboarding window ONLY for ${ip}. It will automatically lock back down in ${mins} min (or click "Lock Down Now").`
+					: r.output
+			};
+		}
+	},
+
+	lockdown_onboarding: {
+		args: { ip: 'string' },
+		call: function(req) {
+			let target = trim(req.args.ip || 'ALL');
+			let entries = lsdir('/tmp/cctv_onboard') || [];
+			let count = 0;
+			for (let fn in entries) {
+				if (!match(fn, /\.meta$/)) continue;
+				let full = '/tmp/cctv_onboard/' + fn;
+				let txt = trim(readfile(full) || '');
+				let parts = split(txt, '|');
+				if (length(parts) >= 4) {
+					if (target == 'ALL' || parts[0] == target) {
+						writefile(full, `${parts[0]}|${parts[1]}|0|${parts[3]}|${parts[4] || ''}\n`);
+						count++;
+					}
+				}
+			}
+			run_cmd('/usr/sbin/cctv-onboard-reaper.sh');
+			return {
+				code: 0,
+				output: (count > 0)
+					? `Locked down ${count} onboarding window(s). Camera LAN is 100% air-gapped again.`
+					: 'No active onboarding windows found.'
+			};
+		}
+	},
+
+	set_static_lease: {
+		args: { mac: 'string', ip: 'string', name: 'string' },
+		call: function(req) {
+			let mac = lc(trim(req.args.mac || ''));
+			let ip = trim(req.args.ip || '');
+			let name = replace(trim(req.args.name || ''), /[^A-Za-z0-9_-]/g, '');
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) {
+				return { code: 1, output: 'Invalid MAC address format (expected aa:bb:cc:dd:ee:ff).' };
+			}
+			if (!valid_camlan_ip(ip)) {
+				return { code: 1, output: 'IP must be inside isolated Camera LAN 10.10.20.2 - 10.10.20.254.' };
+			}
+			if (length(name) == 0) name = 'cam_' + replace(ip, /^10\.10\.20\./, '');
+			if (length(name) > 32) name = substr(name, 0, 32);
+
+			let sec = 'camhost_' + replace(mac, /:/g, '');
+			run_cmd(`uci set dhcp.${sec}=host`);
+			run_cmd(`uci set dhcp.${sec}.name=${sh_quote(name)}`);
+			run_cmd(`uci set dhcp.${sec}.mac=${sh_quote(mac)}`);
+			run_cmd(`uci set dhcp.${sec}.ip=${sh_quote(ip)}`);
+			run_cmd(`uci set dhcp.${sec}.dns='0'`);
+			run_cmd('uci commit dhcp');
+			let r = run_cmd('/etc/init.d/dnsmasq reload');
+			return {
+				code: r.code,
+				output: (r.code == 0)
+					? `Pinned static IP ${ip} (${name}) for MAC ${mac}. Reconnect/reboot the camera to pick up the new IP.`
+					: r.output
+			};
+		}
+	},
+
+	open_cam_proxy: {
+		args: { ip: 'string', cam_port: 0, mac: 'string' },
+		call: function(req) {
+			let ip = trim(req.args.ip || '');
+			let cport = int(req.args.cam_port || 80);
+			let mac = lc(trim(req.args.mac || ''));
+			if (!valid_camlan_ip(ip)) {
+				return { code: 1, output: 'Target IP must be inside isolated Camera LAN (10.10.20.2 - 10.10.20.254).' };
+			}
+			if (cport < 1 || cport > 65535) {
+				return { code: 1, output: 'Invalid camera port (1-65535).' };
+			}
+			if (!mac) mac = lookup_mac_by_ip(ip);
+			let slug = normalize_mac_slug(mac, ip);
+
+			mkdir(NGINX_PROXY_DIR, 0755);
+			let conf_path = `${NGINX_PROXY_DIR}/${slug}.conf`;
+			let conf = build_nginx_proxy_conf(slug, mac, ip, cport);
+			if (!writefile(conf_path, conf)) {
+				return { code: 1, output: `Failed to write ${conf_path}` };
+			}
+
+			let chk = run_cmd('nginx -t -c /etc/nginx/nginx.conf');
+			if (chk.code != 0) {
+				unlink(conf_path);
+				return { code: 1, output: 'Nginx config test failed: ' + chk.output };
+			}
+
+			let rel = run_cmd('/etc/init.d/nginx running && nginx -s reload || /etc/init.d/nginx start');
+			return {
+				code: rel.code,
+				section: slug,
+				mac_slug: slug,
+				mac: mac,
+				path: `/proxy/${slug}/`,
+				dest_ip: ip,
+				dest_port: cport,
+				output: (rel.code == 0)
+					? `Opened Nginx Web-UI proxy at /proxy/${slug}/ -> ${ip}:${cport} (camera remains 100% air-gapped).`
+					: rel.output
+			};
+		}
+	},
+
+	close_cam_proxy: {
+		args: { section: 'string' },
+		call: function(req) {
+			let sec = trim(req.args.section || 'ALL');
+			let count = 0;
+
+			if (sec == 'ALL') {
+				let files = lsdir(NGINX_PROXY_DIR) || [];
+				for (let fn in files) {
+					if (!match(fn, /\.conf$/) || fn == '00-placeholder.conf') continue;
+					if (unlink(`${NGINX_PROXY_DIR}/${fn}`)) count++;
+				}
+				// Clean up any legacy firewall DNAT proxy rules too
+				let u = cursor();
+				let fw_all = u.get_all('firewall') || {};
+				let fw_del = [];
+				for (let sname, s in fw_all) {
+					if (s['.type'] == 'redirect' && substr(sname, 0, 14) == 'cctv_camproxy_') push(fw_del, sname);
+				}
+				u.unload();
+				if (length(fw_del) > 0) {
+					for (let d in fw_del) { run_cmd(`uci -q delete firewall.${d}`); count++; }
+					run_cmd('uci commit firewall && /etc/init.d/firewall reload');
+				}
+			} else if (match(sec, /^[0-9a-zA-Z_-]+$/)) {
+				if (unlink(`${NGINX_PROXY_DIR}/${sec}.conf`)) count++;
+				if (substr(sec, 0, 14) == 'cctv_camproxy_') {
+					run_cmd(`uci -q delete firewall.${sec} && uci commit firewall && /etc/init.d/firewall reload`);
+					count++;
+				}
+			} else {
+				return { code: 1, output: 'Invalid proxy identifier.' };
+			}
+
+			let rel = run_cmd('/etc/init.d/nginx running && nginx -s reload || true');
+			return {
+				code: 0,
+				output: `Closed ${count} Nginx camera Web-UI proxy rule(s).`
+			};
+		}
+	},
+
+	quick_add_camera: {
+		args: { name: 'string', source: 'string', transport: 'string', record: true, storage: 'string' },
+		call: function(req) {
+			let cfg = get_mounts();
+			let name = replace(trim(req.args.name || ''), /[^A-Za-z0-9_-]/g, '');
+			let src = trim(req.args.source || '');
+			let tr = req.args.transport || 'tcp';
+			let storage = req.args.storage || 'pool';
+			let rec = req.args.record ? '1' : '0';
+
+			if (length(name) == 0 || length(name) > 32) {
+				return { code: 1, output: 'Camera name must be 1-32 alphanumeric/underscore/dash characters (e.g. cam1).' };
+			}
+			if (!match(src, /^(rtsp|rtsps|rtmp|http|https|srt):\/\/\S+$/)) {
+				return { code: 1, output: 'Source URL must start with rtsp://, rtsps://, rtmp://, http://, https://, or srt://.' };
+			}
+			if (tr != 'tcp' && tr != 'udp' && tr != 'automatic') tr = 'tcp';
+			if (storage != 'pool' && storage != 'ssd' && storage != 'hdd') storage = 'pool';
+
+			run_cmd(`uci set cctv_nvr.${name}=camera`);
+			run_cmd(`uci set cctv_nvr.${name}.enabled='1'`);
+			run_cmd(`uci set cctv_nvr.${name}.name=${sh_quote(name)}`);
+			run_cmd(`uci set cctv_nvr.${name}.source=${sh_quote(src)}`);
+			run_cmd(`uci set cctv_nvr.${name}.transport=${sh_quote(tr)}`);
+			run_cmd(`uci set cctv_nvr.${name}.record=${rec}`);
+			run_cmd(`uci set cctv_nvr.${name}.storage=${sh_quote(storage)}`);
+			run_cmd(`uci set cctv_nvr.${name}.segment='10m'`);
+			run_cmd(`uci set cctv_nvr.${name}.delete_after='0s'`);
+			run_cmd('uci commit cctv_nvr');
+			let r = run_cmd('/etc/init.d/mediamtx restart');
+			return {
+				code: r.code,
+				name: name,
+				rtsp_port: cfg.rtsp_port,
+				output: (r.code == 0)
+					? `Added "${name}" and reloaded MediaMTX. Proxied Home LAN stream: rtsp://<NVR-IP>${cfg.rtsp_port == '554' ? '' : ':' + cfg.rtsp_port}/${name}`
+					: r.output
+			};
+		}
+	},
+
+	set_cam_wifi: {
+		args: { enabled: true, ssid: 'string', key: 'string', channel: 'string' },
+		call: function(req) {
+			let ssid = trim(req.args.ssid || '');
+			let key = req.args.key || '';
+			let chan = trim(req.args.channel || 'auto');
+			let en = req.args.enabled ? '0' : '1';
+
+			if (length(ssid) < 1 || length(ssid) > 32) {
+				return { code: 1, output: 'Wi-Fi SSID must be 1 to 32 characters.' };
+			}
+			if (length(key) < 8 || length(key) > 63) {
+				return { code: 1, output: 'WPA2 Password must be 8 to 63 characters.' };
+			}
+			if (chan != 'auto' && !match(chan, /^([1-9]|1[0-1])$/)) {
+				return { code: 1, output: 'Channel must be "auto" or 1-11 (2.4 GHz).' };
+			}
+
+			let u = cursor();
+			let wl_all = u.get_all('wireless') || {};
+			let iface_sec = '';
+			let dev_sec = 'radio0';
+			for (let sname, sec in wl_all) {
+				if (sec['.type'] == 'wifi-iface') {
+					iface_sec = sname;
+					dev_sec = sec.device || 'radio0';
+					break;
+				}
+			}
+			u.unload();
+
+			if (!iface_sec) {
+				return { code: 1, output: 'No 2.4 GHz Wi-Fi radio detected in /etc/config/wireless.' };
+			}
+
+			run_cmd(`uci set wireless.${dev_sec}.channel=${sh_quote(chan)}`);
+			run_cmd(`uci -q delete wireless.${dev_sec}.disabled`);
+			run_cmd(`uci set wireless.${iface_sec}.network='camlan'`);
+			run_cmd(`uci set wireless.${iface_sec}.mode='ap'`);
+			run_cmd(`uci set wireless.${iface_sec}.ssid=${sh_quote(ssid)}`);
+			run_cmd(`uci set wireless.${iface_sec}.encryption='psk2'`);
+			run_cmd(`uci set wireless.${iface_sec}.key=${sh_quote(key)}`);
+			run_cmd(`uci set wireless.${iface_sec}.disabled=${en}`);
+			run_cmd('uci commit wireless');
+			writefile('/etc/cctv-nvr-wifi-init', '1\n');
+			let r = run_cmd('/sbin/wifi reload');
+			return {
+				code: r.code,
+				output: (r.code == 0)
+					? `Camera Wi-Fi AP updated (SSID="${ssid}", Channel=${chan}, ${req.args.enabled ? 'ENABLED' : 'DISABLED'}, isolated on camlan).`
+					: r.output
+			};
+		}
+	},
+
+	list_disks: {
+		call: function() {
+			let cfg = get_mounts();
+			// Auto-rescan any 0-byte USB-SATA bridge (e.g. ASMedia ASM1153E slow SATA power-up)
+			let rescanned = false;
+			for (let dn in (lsdir('/sys/block') || [])) {
+				if (!match(dn, /^sd[a-z]+$/)) continue;
+				let sz = trim(readfile(`/sys/block/${dn}/size`) || '0');
+				if (sz == '0') {
+					writefile(`/sys/block/${dn}/device/rescan`, '1\n');
+					rescanned = true;
+				}
+			}
+			if (rescanned) run_cmd('sleep 1');
+			let r = run_cmd('lsblk -J -b -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL,TRAN,ROTA,LABEL,UUID');
+			let disks = [];
+			if (r.code == 0 && length(r.output) > 0) {
+				try {
+					let j = json(r.output);
+					for (let b in (j.blockdevices || [])) {
+						if (!match(b.name || '', /^sd[a-z]+$/)) continue;
+						let sm = run_cmd(`smartctl -n standby -H -A /dev/${b.name}`);
+						if (index(sm.output, 'specify device type') >= 0 || index(sm.output, 'Unknown USB bridge') >= 0) {
+							sm = run_cmd(`smartctl -d sat -n standby -H -A /dev/${b.name}`);
+						}
+						let power_state = 'ACTIVE';
+						let health = 'N/A';
+						let temp_c = null;
+						if (index(sm.output, 'STANDBY') >= 0 || index(sm.output, 'SLEEP') >= 0) {
+							power_state = 'STANDBY (Sleeping)';
+							health = 'Sleeping';
+						} else {
+							if (index(sm.output, 'PASSED') >= 0 || index(sm.output, 'OK') >= 0)
+								health = 'PASSED';
+							else if (index(sm.output, 'FAILED') >= 0)
+								health = 'FAILED';
+							for (let sl in split(sm.output, '\n')) {
+								if (index(sl, 'Temperature_Celsius') >= 0 || index(sl, 'Airflow_Temperature_Cel') >= 0) {
+									let scols = split(trim(sl), /\s+/);
+									if (length(scols) >= 10 && match(scols[9], /^[0-9]{1,3}$/)) {
+										temp_c = int(scols[9]);
+										break;
+									}
+								}
+							}
+						}
+						b.power_state = power_state;
+						b.smart_health = health;
+						b.temp_c = temp_c;
+						push(disks, b);
+					}
+				} catch (e) {}
+			}
+			return {
+				disks: disks,
+				pool_mount: cfg.pool,
+				ssd_mount: cfg.ssd,
+				hdd_mount: cfg.hdd,
+				pool_df: df_info(cfg.pool),
+				ssd_df: df_info(cfg.ssd),
+				hdd_df: df_info(cfg.hdd)
+			};
+		}
+	},
+
+	disk_action: {
+		args: { action: 'string', device: 'string', label: 'string' },
+		call: function(req) {
+			let act = req.args.action;
+			let dev = req.args.device;
+			if (!valid_sd_dev(dev)) {
+				return { code: 1, output: 'Invalid or protected device name (only /dev/sd* allowed).' };
+			}
+			let dev_path = '/dev/' + dev;
+			let cfg = get_mounts();
+
+			if (act == 'unmount') {
+				run_cmd('/etc/init.d/mediamtx stop');
+				run_cmd('/etc/init.d/nvr-mergerfs stop');
+				run_cmd('sync');
+				let u = run_cmd(`umount ${sh_quote(dev_path)}`);
+				run_cmd('/etc/init.d/nvr-mergerfs start');
+				return { code: u.code, output: (u.code == 0) ? `Safely unmounted ${dev_path} (pool updated).` : u.output };
+			}
+
+			if (act == 'spindown') {
+				let base = replace(dev, /[0-9]+$/, '');
+				run_cmd('sync');
+				let r1 = run_cmd(`hd-idle -t ${sh_quote(base)}`);
+				if (r1.code != 0) {
+					r1 = run_cmd(`smartctl -s standby,now /dev/${base}`);
+					if (r1.code != 0) r1 = run_cmd(`smartctl -d sat -s standby,now /dev/${base}`);
+				}
+				return { code: r1.code, output: r1.output || `Sent standby command to /dev/${base}.` };
+			}
+
+			if (act == 'mount_ssd' || act == 'mount_hdd') {
+				let target = (act == 'mount_ssd') ? cfg.ssd : cfg.hdd;
+				mkdir(target, 0755);
+				run_cmd('/etc/init.d/mediamtx stop');
+				run_cmd('/etc/init.d/nvr-mergerfs stop');
+				run_cmd(`umount ${sh_quote(dev_path)} 2>/dev/null || true`);
+				run_cmd(`umount ${sh_quote(target)} 2>/dev/null || true`);
+				let m = run_cmd(`mount -o noatime ${sh_quote(dev_path)} ${sh_quote(target)}`);
+				if (m.code != 0) return m;
+				mkdir(target + '/recordings', 0755);
+
+				let uuid = trim(run_cmd(`blkid -s UUID -o value ${sh_quote(dev_path)}`).output);
+				if (length(uuid) > 0) {
+					let sec_name = (act == 'mount_ssd') ? 'nvr_ssd' : 'nvr_hdd';
+					run_cmd(`uci set fstab.${sec_name}=mount`);
+					run_cmd(`uci set fstab.${sec_name}.uuid=${sh_quote(uuid)}`);
+					run_cmd(`uci set fstab.${sec_name}.target=${sh_quote(target)}`);
+					run_cmd(`uci set fstab.${sec_name}.options='noatime'`);
+					run_cmd(`uci set fstab.${sec_name}.enabled='1'`);
+					run_cmd('uci commit fstab');
+				}
+				run_cmd('/etc/init.d/nvr-mergerfs start');
+				run_cmd('/etc/init.d/mediamtx start');
+				return { code: 0, output: `Mounted ${dev_path} at ${target} (UUID=${uuid}), refreshed mergerfs pool ${cfg.pool}, and started MediaMTX.` };
+			}
+
+			if (act == 'format_ext4') {
+				let lbl = replace(req.args.label || 'NVR_DATA', /[^A-Za-z0-9_-]/g, '');
+				if (length(lbl) == 0) lbl = 'NVR_DATA';
+				if (length(lbl) > 16) lbl = substr(lbl, 0, 16);
+
+				run_cmd('/etc/init.d/mediamtx stop');
+				run_cmd('/etc/init.d/nvr-mergerfs stop');
+				run_cmd('sync');
+				let base = replace(dev, /[0-9]+$/, '');
+				run_cmd(`for p in /dev/${base}*; do umount "$p" 2>/dev/null || true; done`);
+
+				let fmt = run_cmd(`mkfs.ext4 -F -m 1 -L ${sh_quote(lbl)} ${sh_quote(dev_path)}`);
+				run_cmd('sync');
+				return {
+					code: fmt.code,
+					output: (fmt.code == 0)
+						? `Formatted ${dev_path} as ext4 (label=${lbl}). You can now mount it as SSD Cache or HDD Archive.\n${fmt.output}`
+						: `Format failed:\n${fmt.output}`
+				};
+			}
+
+			return { code: 1, output: 'Unknown disk action' };
+		}
+	},
+
+	get_timeline: {
+		args: { camera: 'string', date: 'string' },
+		call: function(req) {
+			let cfg = get_mounts();
+			let cam = replace(trim(req.args.camera || ''), /[^A-Za-z0-9_-]/g, '');
+			let date_filter = trim(req.args.date || '');
+
+			// Determine router timezone offset (e.g. +0000 -> +00:00) for accurate filename timestamps
+			let tz_iso = 'Z';
+			let tz_r = run_cmd('date +%z');
+			let tz_m = match(trim(tz_r.output || ''), /^([+-][0-9]{2})([0-9]{2})$/);
+			if (tz_m) tz_iso = `${tz_m[1]}:${tz_m[2]}`;
+
+			// Collect configured enabled cameras
+			let u = cursor();
+			let nvr_all = u.get_all('cctv_nvr') || {};
+			let cams = [];
+			let cam_seen = {};
+			for (let sname, sec in nvr_all) {
+				if (sec['.type'] != 'camera') continue;
+				let cname = sec.name || sname;
+				if (sec.enabled != '1') continue;
+				cam_seen[cname] = true;
+				push(cams, {
+					section: sname,
+					name: cname,
+					record: (sec.record == '1'),
+					cam_type: sec.cam_type || '',
+					managed: (sec.cam_managed == '1'),
+					webui_locked: (sec.cam_webui_locked == '1')
+				});
+			}
+			u.unload();
+
+			// Also discover any archived camera folders on SSD/HDD so old recordings stay searchable
+			for (let t in ['ssd', 'hdd']) {
+				let rdir = (t == 'ssd' ? cfg.ssd : cfg.hdd) + '/recordings';
+				let dirs = lsdir(rdir);
+				if (!dirs) continue;
+				for (let dn in dirs) {
+					if (dn == '.' || dn == '..' || cam_seen[dn]) continue;
+					let dst = stat(rdir + '/' + dn);
+					if (!dst || dst.type != 'directory') continue;
+					cam_seen[dn] = true;
+					push(cams, { section: '', name: dn, record: false, cam_type: 'archive', managed: false, webui_locked: false });
+				}
+			}
+
+			if (!cam && length(cams) > 0) cam = cams[0].name;
+
+			// 1. Query MediaMTX Playback API (:9996/list) on loopback (fast, immune to CORS/HTTPS)
+			let spans = [];
+			if (cam) {
+				let pb = run_cmd(`uclient-fetch -qO- -T 3 ${sh_quote('http://127.0.0.1:' + cfg.playback_port + '/list?path=' + cam)}`);
+				if (pb.code == 0 && length(pb.output) > 1 && substr(trim(pb.output), 0, 1) == '[') {
+					try {
+						let arr = json(pb.output);
+						if (type(arr) == 'array') {
+							for (let sp in arr) {
+								if (sp && sp.start) {
+									push(spans, {
+										start: sp.start,
+										duration: sp.duration || 0
+									});
+								}
+							}
+						}
+					} catch (e) {}
+				}
+			}
+
+			// 2. Scan SSD + HDD recordings for this camera (calendar dates, sizes & SSD/HDD tier tags)
+			let files = [];
+			let dates_map = {};
+			if (cam) {
+				for (let t in ['ssd', 'hdd']) {
+					let base = (t == 'ssd' ? cfg.ssd : cfg.hdd) + '/recordings/' + cam;
+					let entries = lsdir(base);
+					if (!entries) continue;
+					for (let fn in entries) {
+						if (fn == '.' || fn == '..') continue;
+						let st = stat(base + '/' + fn);
+						if (!st || st.type != 'file') continue;
+						let dm = match(fn, /^([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{2})-([0-9]{2})-([0-9]{2})/);
+						let dstr = dm ? dm[1] : '';
+						let iso = dm ? `${dm[1]}T${dm[2]}:${dm[3]}:${dm[4]}${tz_iso}` : '';
+						if (dstr) dates_map[dstr] = (dates_map[dstr] || 0) + 1;
+						push(files, {
+							name: fn,
+							tier: t,
+							date: dstr,
+							start_iso: iso,
+							size: st.size || 0,
+							mtime: st.mtime || 0
+						});
+					}
+				}
+			}
+			sort(files, (a, b) => (a.name < b.name ? 1 : -1));
+			let avail_dates = keys(dates_map);
+			sort(avail_dates, (a, b) => (a < b ? 1 : -1));
+
+			// Keep up to 400 most recent files matching optional date_filter (including neighbor day for TZ overlap)
+			let out_files = files;
+			if (date_filter && length(files) > 400) {
+				out_files = filter(files, f => (f.date == date_filter));
+			}
+			if (length(out_files) > 400) out_files = slice(out_files, 0, 400);
+
+			return {
+				camera: cam,
+				cameras: cams,
+				spans: spans,
+				files: out_files,
+				dates: avail_dates,
+				tz_offset: tz_iso,
+				ports: {
+					rtsp: cfg.rtsp_port,
+					webrtc: cfg.webrtc_port,
+					hls: cfg.hls_port,
+					playback: cfg.playback_port
+				},
+				now_epoch: time()
+			};
+		}
+	},
+
+	list_recordings: {
+		args: { tier: 'string', camera: 'string' },
+		call: function(req) {
+			let cfg = get_mounts();
+			let tier = req.args.tier || 'all';
+			let cam = req.args.camera || '';
+			let files = [];
+			if (tier == 'all' || tier == 'ssd') {
+				let ssd_rec = cfg.ssd + '/recordings';
+				if (stat(ssd_rec)) walk_recordings(ssd_rec, '', 'ssd', cam, files);
+			}
+			if (tier == 'all' || tier == 'hdd') {
+				let hdd_rec = cfg.hdd + '/recordings';
+				if (stat(hdd_rec)) walk_recordings(hdd_rec, '', 'hdd', cam, files);
+			}
+			sort(files, (a, b) => b.mtime - a.mtime);
+
+			let total_bytes = 0;
+			let cams_map = {};
+			for (let f in files) {
+				total_bytes += f.size;
+				cams_map[f.camera] = (cams_map[f.camera] || 0) + 1;
+			}
+			let total_count = length(files);
+			if (length(files) > 500) {
+				files = slice(files, 0, 500);
+			}
+			return {
+				total_count: total_count,
+				total_bytes: total_bytes,
+				cameras: keys(cams_map),
+				files: files,
+				playback_port: cfg.playback_port
+			};
+		}
+	},
+
+	delete_recordings: {
+		args: { action: 'string', tier: 'string', files: [], days: 0, camera: 'string' },
+		call: function(req) {
+			let cfg = get_mounts();
+			let act = req.args.action || '';
+			let removed = 0;
+			let failed = 0;
+
+			function safe_base(t) {
+				if (t == 'ssd') return realpath(cfg.ssd + '/recordings');
+				if (t == 'hdd') return realpath(cfg.hdd + '/recordings');
+				return null;
+			}
+
+			if (act == 'files') {
+				let items = req.args.files || [];
+				for (let it in items) {
+					let base = safe_base(it.tier);
+					let rel = it.rel_path || '';
+					if (!base || !rel || index(rel, '..') >= 0 || substr(rel, 0, 1) == '/') {
+						failed++;
+						continue;
+					}
+					let full = realpath(base + '/' + rel);
+					if (!full || substr(full, 0, length(base) + 1) != base + '/') {
+						failed++;
+						continue;
+					}
+					if (unlink(full)) removed++; else failed++;
+				}
+				return { code: 0, removed: removed, failed: failed, output: `Deleted ${removed} file(s) (${failed} failed).` };
+			}
+
+			if (act == 'older_than') {
+				let days = int(req.args.days || 7);
+				if (days < 0) days = 0;
+				let cutoff = time() - (days * 86400);
+				let tiers = (req.args.tier == 'ssd' || req.args.tier == 'hdd') ? [req.args.tier] : ['ssd', 'hdd'];
+				for (let t in tiers) {
+					let base = safe_base(t);
+					if (!base) continue;
+					let list = [];
+					walk_recordings(base, '', t, req.args.camera || '', list);
+					for (let f in list) {
+						if (f.mtime <= cutoff) {
+							if (unlink(base + '/' + f.rel_path)) removed++; else failed++;
+						}
+					}
+				}
+				return { code: 0, removed: removed, failed: failed, output: `Deleted ${removed} file(s) older than ${days} day(s).` };
+			}
+
+			if (act == 'purge_camera') {
+				let cam = req.args.camera || '';
+				if (!cam || index(cam, '..') >= 0 || index(cam, '/') >= 0) {
+					return { code: 1, output: 'Invalid camera name.' };
+				}
+				let tiers = (req.args.tier == 'ssd' || req.args.tier == 'hdd') ? [req.args.tier] : ['ssd', 'hdd'];
+				for (let t in tiers) {
+					let base = safe_base(t);
+					if (!base) continue;
+					let list = [];
+					walk_recordings(base, '', t, cam, list);
+					for (let f in list) {
+						if (unlink(base + '/' + f.rel_path)) removed++; else failed++;
+					}
+				}
+				return { code: 0, removed: removed, failed: failed, output: `Purged ${removed} recording file(s) for camera "${cam}".` };
+			}
+
+			return { code: 1, output: 'Unknown delete action.' };
+		}
+	},
+
+	get_logs: {
+		call: function() {
+			let r = run_cmd("logread | grep -iE 'mediamtx|cctv-nvr|nvr-tier|nvr-prune|nvr-mergerfs|hd-idle|ata[0-9]|sd[a-z]' | tail -n 100");
+			return { logs: r.output || '(no matching NVR log lines yet)' };
+		}
+	},
+
+	get_yaml: {
+		call: function() {
+			return {
+				active_yaml: readfile('/etc/mediamtx/mediamtx.yml') || '',
+				custom_yaml: readfile('/etc/mediamtx/mediamtx.custom.yml') || ''
+			};
+		}
+	},
+
+	save_custom_yaml: {
+		args: { content: 'string', enable: true },
+		call: function(req) {
+			let content = req.args.content || '';
+			if (length(content) < 10) return { code: 1, output: 'YAML content is empty.' };
+			writefile('/etc/mediamtx/mediamtx.custom.yml', content);
+			let en = req.args.enable ? '1' : '0';
+			run_cmd(`uci set cctv_nvr.main.custom_yaml=${en} && uci commit cctv_nvr`);
+			let r = run_cmd('/etc/init.d/mediamtx restart');
+			return { code: r.code, output: (r.code == 0) ? 'Saved /etc/mediamtx/mediamtx.custom.yml and reloaded MediaMTX.' : r.output };
+		}
+	}
+};
+
+return { 'luci.cctv_nvr': methods };

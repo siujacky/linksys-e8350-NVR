@@ -1,0 +1,60 @@
+{
+	"luci-app-cctv-nvr": {
+		"description": "Grant access to CCTV NVR LuCI application",
+		"read": {
+			"ubus": {
+				"luci.cctv_nvr": [
+					"status",
+					"list_disks",
+					"list_recordings",
+					"get_logs",
+					"get_yaml",
+					"list_camlan_clients",
+					"discover_onvif",
+					"probe_camera",
+					"cctv_sd_detect",
+					"cctv_sd_status",
+					"get_timeline"
+				]
+			},
+			"uci": [
+				"cctv_nvr",
+				"fstab",
+				"dhcp",
+				"firewall",
+				"wireless"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.cctv_nvr": [
+					"service_action",
+					"disk_action",
+					"delete_recordings",
+					"save_custom_yaml",
+					"set_static_lease",
+					"open_cam_proxy",
+					"close_cam_proxy",
+					"quick_add_camera",
+					"adopt_camera",
+					"dismiss_new_device",
+					"enable_onboarding_window",
+					"lockdown_onboarding",
+					"set_cam_wifi",
+					"cctv_sd_adopt",
+					"cctv_sd_ptz",
+					"cctv_sd_set_config",
+					"cctv_sd_unadopt",
+					"cctv_sd_talk_token"
+				]
+			},
+			"uci": [
+				"cctv_nvr",
+				"fstab",
+				"dhcp",
+				"firewall",
+				"wireless"
+			]
+		}
+	}
+}
