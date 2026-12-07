@@ -1,0 +1,430 @@
+#!/usr/bin/ucode
+'use strict';
+
+/*
+ * cctv-nvr-eventd - OpenWrt NVR Camera Event Collector & MediaMTX Recording Trigger
+ *
+ * Captures events from:
+ *   1. Signed HTTP/JSON camera webhooks (POST /api/events/ingest) — AX513CE Doorbell
+ *      (ax513-notifyd), Thingino send2webhook, Home Assistant, or custom camera scripts.
+ *      Verifies optional Bearer token and/or HMAC-SHA256 (X-Doorbell-Signature / X-Hub-Signature-256).
+ *   2. ONVIF PullPoint notifications (parse_onvif_notifications) — Swann SE3KPT, AK3918,
+ *      FH8632V2, AX513CE, or any standard ONVIF Profile S/T camera.
+ *
+ * Actions on every normalized event:
+ *   - Writes bounded JSONL index to <storage>/events/YYYY-MM-DD.jsonl (never touches NAND flash!)
+ *   - Saves optional base64 JPEG thumbnail (< 512 KiB, verified SOI 0xFF 0xD8)
+ *   - Deduplicates bursts within 3 s per (camera, type)
+ *   - For cameras with UCI option record_mode 'event', triggers MediaMTX PATCH
+ *     /v3/config/paths/patch/<cam> {"record":true} with automatic post-roll stop timer
+ *   - Optionally forwards compact JSON alert to local fuss-nvr-link loopback relay
+ */
+
+import { cursor } from 'uci';
+import { open, readfile, writefile, stat, mkdir, lsdir, popen } from 'fs';
+import { sha256 } from 'digest';
+import * as socket from 'socket';
+
+const MAX_BODY_BYTES = 768 * 1024;  // 768 KiB cap (JSON + up to 512 KiB base64 JPEG)
+const MAX_SNAP_BYTES = 512 * 1024;
+const DEDUP_WINDOW_S = 3;
+
+function sh_quote(s) {
+	return "'" + replace(sprintf('%s', s || ''), "'", "'\\''") + "'";
+}
+
+function log_msg(msg) {
+	let line = replace(sprintf('%s', msg || ''), /[\r\n]+/g, ' ');
+	warn(`[cctv-nvr-eventd] ${line}\n`);
+}
+
+function hex_to_bytes(hex) {
+	let out = '';
+	for (let i = 0; i + 1 < length(hex); i += 2) {
+		out += chr(int(substr(hex, i, 2), 16));
+	}
+	return out;
+}
+
+function hmac_sha256_hex(secret, message) {
+	let key = sprintf('%s', secret || '');
+	let msg = sprintf('%s', message || '');
+	if (length(key) > 64) {
+		key = hex_to_bytes(sha256(key));
+	}
+	while (length(key) < 64) key += '\x00';
+	let ipad = '';
+	let opad = '';
+	for (let i = 0; i < 64; i++) {
+		let b = ord(key, i);
+		ipad += chr(b ^ 0x36);
+		opad += chr(b ^ 0x5c);
+	}
+	let inner = hex_to_bytes(sha256(ipad + msg));
+	return lc(sha256(opad + inner));
+}
+
+function ct_equal(a, b) {
+	if (type(a) != 'string' || type(b) != 'string') return false;
+	if (length(a) != length(b)) return false;
+	let diff = 0;
+	for (let i = 0; i < length(a); i++) {
+		diff |= (ord(a, i) ^ ord(b, i));
+	}
+	return diff == 0;
+}
+
+function sanitize_cam(raw) {
+	let s = replace(sprintf('%s', raw || ''), /[^A-Za-z0-9_-]/g, '_');
+	s = replace(s, /^_+|_+$/g, '');
+	if (length(s) > 48) s = substr(s, 0, 48);
+	return s || 'unknown';
+}
+
+function normalize_event_type(raw) {
+	let s = lc(trim(sprintf('%s', raw || '')));
+	if (s == 'ring' || s == 'doorbell' || s == 'doorbellbutton' || s == 'button' || index(s, 'doorbell') >= 0 || index(s, 'digitalinput') >= 0)
+		return 'doorbell';
+	if (s == 'person' || s == 'people' || s == 'human' || s == 'ai' || index(s, 'peopledetect') >= 0)
+		return 'person';
+	if (s == 'pir' || s == 'motion' || index(s, 'cellmotion') >= 0 || index(s, 'motion') >= 0)
+		return 'motion';
+	if (s == 'sound' || s == 'audio' || index(s, 'detectedsound') >= 0)
+		return 'sound';
+	if (s == 'ble' || s == 'qr' || s == 'tamper' || s == 'test')
+		return s;
+	return 'event';
+}
+
+function utc_iso(ts) {
+	let tm = gmtime(ts);
+	return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec);
+}
+
+function utc_date(ts) {
+	let tm = gmtime(ts);
+	return sprintf('%04d-%02d-%02d', tm.year, tm.mon, tm.mday);
+}
+
+function is_mounted(path) {
+	if (!path || !stat(path)) return false;
+	let p = popen(`mountpoint -q ${sh_quote(path)} 2>/dev/null && echo 1`, 'r');
+	if (!p) return false;
+	let out = trim(p.read('all') || '');
+	p.close();
+	return out == '1';
+}
+
+function load_cfg() {
+	let env_dir = getenv('NVR_EVENTS_DIR');
+	let c = cursor();
+	let pool = c.get('cctv_nvr', 'main', 'pool_mount') || '/mnt/nvr';
+	let ssd  = c.get('cctv_nvr', 'main', 'ssd_mount') || '/mnt/ssd';
+	let hdd  = c.get('cctv_nvr', 'main', 'hdd_mount') || '/mnt/hdd';
+	let api_port = int(c.get('cctv_nvr', 'main', 'api_port') || '9997');
+	let pb_port  = int(c.get('cctv_nvr', 'main', 'playback_port') || '9996');
+
+	let listen_addr    = getenv('NVR_EVENTS_ADDR') || c.get('cctv_nvr', 'events', 'listen_addr') || '127.0.0.1';
+	let listen_port    = int(getenv('NVR_EVENTS_PORT') || c.get('cctv_nvr', 'events', 'listen_port') || '9995');
+	let webhook_token  = getenv('NVR_EVENTS_TOKEN') != null ? getenv('NVR_EVENTS_TOKEN') : (c.get('cctv_nvr', 'events', 'webhook_token') || '');
+	let webhook_secret = getenv('NVR_EVENTS_SECRET') != null ? getenv('NVR_EVENTS_SECRET') : (c.get('cctv_nvr', 'events', 'webhook_secret') || '');
+	let pre_roll       = int(c.get('cctv_nvr', 'events', 'pre_roll_sec') || '10');
+	let post_roll      = int(c.get('cctv_nvr', 'events', 'post_roll_sec') || '30');
+	let relay_url      = getenv('NVR_EVENTS_RELAY_URL') != null ? getenv('NVR_EVENTS_RELAY_URL') : (c.get('cctv_nvr', 'events', 'relay_url') || 'http://127.0.0.1:9994/internal/event');
+	let relay_secret   = getenv('NVR_EVENTS_RELAY_SECRET') || c.get('cctv_nvr', 'events', 'relay_secret') || '';
+
+	let event_cams = {};
+	c.foreach('cctv_nvr', 'camera', function(s) {
+		if (s.enabled == '1' && s.record_mode == 'event') {
+			let nm = sanitize_cam(s.name || s['.name']);
+			event_cams[nm] = true;
+		}
+	});
+
+	let events_dir = env_dir;
+	if (!events_dir) {
+		if (is_mounted(pool)) events_dir = pool + '/events';
+		else if (is_mounted(ssd)) events_dir = ssd + '/events';
+		else if (is_mounted(hdd)) events_dir = hdd + '/events';
+		else events_dir = '/tmp/nvr_events';
+	}
+	mkdir(events_dir, 0755);
+
+	return {
+		events_dir,
+		listen_addr,
+		listen_port,
+		webhook_token,
+		webhook_secret,
+		pre_roll: pre_roll > 0 ? pre_roll : 10,
+		post_roll: post_roll > 0 ? post_roll : 30,
+		api_port,
+		pb_port,
+		relay_url,
+		relay_secret,
+		event_cams
+	};
+}
+
+function http_request_simple(method, host, port, path, headers, body) {
+	let s = socket.connect(host, port, { family: socket.AF_INET, socktype: socket.SOCK_STREAM }, 2000);
+	if (!s) return { ok: false, status: 0 };
+	let req = `${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n`;
+	if (body != null) {
+		req += `Content-Length: ${length(body)}\r\n`;
+	}
+	for (let k, v in (headers || {})) {
+		req += `${k}: ${v}\r\n`;
+	}
+	req += '\r\n';
+	if (body != null) req += body;
+	s.send(req);
+	let resp = s.recv(4096) || '';
+	s.close();
+	let m = match(resp, /^HTTP\/1\.[01]\s+([0-9]{3})/);
+	return { ok: m && int(m[1]) >= 200 && int(m[1]) < 300, status: m ? int(m[1]) : 0, raw: resp };
+}
+
+function patch_mediamtx_record(cfg, cam, on) {
+	let body = on ? '{"record":true}' : '{"record":false}';
+	let r = http_request_simple('PATCH', '127.0.0.1', cfg.api_port, `/v3/config/paths/patch/${cam}`,
+		{ 'Content-Type': 'application/json' }, body);
+	log_msg(`mediamtx record=${on ? 'true' : 'false'} for ${cam} -> HTTP ${r.status}`);
+	return r.ok;
+}
+
+function forward_to_relay(cfg, ev_obj) {
+	if (!cfg.relay_url) return;
+	let m = match(cfg.relay_url, /^http:\/\/(127\.0\.0\.1|localhost):([0-9]+)(\/.*)$/);
+	if (!m) return;
+	let hdrs = { 'Content-Type': 'application/json' };
+	if (cfg.relay_secret) hdrs['X-Internal-Secret'] = cfg.relay_secret;
+	http_request_simple('POST', '127.0.0.1', int(m[2]), m[3], hdrs, sprintf('%J', ev_obj));
+}
+
+function parse_onvif_notifications(xml) {
+	let out = [];
+	if (type(xml) != 'string' || !xml) return out;
+	let chunks = split(xml, /<[^>]*NotificationMessage[^>]*>/);
+	for (let i = 1; i < length(chunks); i++) {
+		let block = chunks[i];
+		let tm = match(block, /<[^>]*Topic[^>]*>([^<]+)<\/[^>]*Topic>/);
+		if (!tm) continue;
+		let topic = trim(tm[1]);
+		let sm = match(block, /Name=["'](?:State|IsMotion|IsPeople|LogicalState)["'][^>]*Value=["']([^"']+)["']/);
+		if (sm && lc(sm[1]) == 'false') continue;
+		let um = match(block, /UtcTime=["']([^"']+)["']/);
+		push(out, {
+			topic: topic,
+			type: normalize_event_type(topic),
+			utc: um ? um[1] : ''
+		});
+	}
+	return out;
+}
+
+let dedup_map = {};
+let active_rec_until = {};
+let ev_seq = 0;
+
+function record_event(cfg, payload, source_tag) {
+	let now = time();
+	let ts = int(payload.timestamp || payload.ts || now);
+	if (ts < 1700000000 || ts > now + 86400) ts = now;
+
+	let cam = sanitize_cam(payload.camera || payload.device || payload.cam || 'camera');
+	let etype = normalize_event_type(payload.event || payload.type || 'event');
+	let detail = substr(replace(sprintf('%s', payload.detail || payload.message || ''), /[\r\n]+/g, ' '), 0, 200);
+
+	let dk = `${cam}:${etype}`;
+	if (dedup_map[dk] && (now - dedup_map[dk]) < DEDUP_WINDOW_S) {
+		return { ok: true, deduplicated: true, camera: cam, type: etype };
+	}
+	dedup_map[dk] = now;
+
+	ev_seq++;
+	let id = sprintf('%d-%04d', ts, ev_seq % 10000);
+	let day = utc_date(ts);
+	let snap_rel = '';
+
+	if (type(payload.snapshot_b64) == 'string' && length(payload.snapshot_b64) > 16) {
+		let raw = b64dec(payload.snapshot_b64);
+		if (raw && length(raw) <= MAX_SNAP_BYTES && length(raw) >= 4 && ord(raw, 0) == 0xff && ord(raw, 1) == 0xd8) {
+			let sdir = `${cfg.events_dir}/snaps`;
+			mkdir(sdir, 0755);
+			let ddir = `${sdir}/${day}`;
+			mkdir(ddir, 0755);
+			let sp = `${ddir}/${id}.jpg`;
+			if (writefile(sp, raw)) {
+				snap_rel = `snaps/${day}/${id}.jpg`;
+			}
+		}
+	}
+
+	let clip_start_ts = ts - cfg.pre_roll;
+	let clip_dur = cfg.pre_roll + cfg.post_roll;
+	let ev = {
+		id,
+		ts,
+		iso: utc_iso(ts),
+		camera: cam,
+		type: etype,
+		source: source_tag || 'webhook',
+		detail,
+		snapshot: snap_rel,
+		clip_start: utc_iso(clip_start_ts),
+		clip_duration: clip_dur
+	};
+
+	let jpath = `${cfg.events_dir}/${day}.jsonl`;
+	let fh = open(jpath, 'a');
+	if (!fh) return { ok: false, error: 'failed to write event log' };
+	fh.write(sprintf('%J\n', ev));
+	fh.close();
+
+	if (cfg.event_cams[cam]) {
+		if (!active_rec_until[cam]) {
+			patch_mediamtx_record(cfg, cam, true);
+		}
+		active_rec_until[cam] = now + cfg.post_roll;
+	}
+
+	forward_to_relay(cfg, ev);
+	return { ok: true, event: ev };
+}
+
+function check_auth(cfg, hdrs, raw_body) {
+	if (cfg.webhook_token) {
+		let auth = hdrs['authorization'] || '';
+		let want = 'Bearer ' + cfg.webhook_token;
+		if (!ct_equal(auth, want)) {
+			return 'invalid bearer token';
+		}
+	}
+	if (cfg.webhook_secret) {
+		let sig = hdrs['x-doorbell-signature'] || hdrs['x-hub-signature-256'] || '';
+		let m = match(sig, /^sha256=([0-9a-fA-F]{64})$/);
+		if (!m) return 'missing or malformed HMAC-SHA256 signature';
+		let want_hex = hmac_sha256_hex(cfg.webhook_secret, raw_body);
+		if (!ct_equal(lc(m[1]), want_hex)) {
+			return 'HMAC-SHA256 signature mismatch';
+		}
+	}
+	return null;
+}
+
+function send_http_json(cli, code, reason, obj) {
+	let body = sprintf('%J\n', obj);
+	let resp = `HTTP/1.1 ${code} ${reason}\r\n` +
+		`Content-Type: application/json; charset=utf-8\r\n` +
+		`Content-Length: ${length(body)}\r\n` +
+		`X-Content-Type-Options: nosniff\r\n` +
+		`Connection: close\r\n\r\n` + body;
+	cli.send(resp);
+}
+
+function handle_client(cfg, cli) {
+	let buf = '';
+	let deadline = time() + 5;
+	let hdr_end = -1;
+	while (time() <= deadline && length(buf) < MAX_BODY_BYTES + 8192) {
+		let chunk = cli.recv(4096);
+		if (!chunk || length(chunk) == 0) break;
+		buf += chunk;
+		if (hdr_end < 0) {
+			hdr_end = index(buf, '\r\n\r\n');
+		}
+		if (hdr_end >= 0) {
+			let head = substr(buf, 0, hdr_end);
+			let cm = match(head, /\r\n[Cc]ontent-[Ll]ength:\s*([0-9]+)/);
+			let clen = cm ? int(cm[1]) : 0;
+			if (clen > MAX_BODY_BYTES) {
+				send_http_json(cli, 413, 'Payload Too Large', { ok: false, error: 'payload too large' });
+				return;
+			}
+			if (length(buf) >= hdr_end + 4 + clen) break;
+		}
+	}
+	if (hdr_end < 0) {
+		send_http_json(cli, 400, 'Bad Request', { ok: false, error: 'incomplete HTTP request' });
+		return;
+	}
+	let head = substr(buf, 0, hdr_end);
+	let lines = split(head, '\r\n');
+	let rl = match(lines[0] || '', /^([A-Z]+)\s+([^\s?]+)/);
+	if (!rl) {
+		send_http_json(cli, 400, 'Bad Request', { ok: false, error: 'malformed request line' });
+		return;
+	}
+	let method = rl[1];
+	let path = rl[2];
+	let hdrs = {};
+	for (let i = 1; i < length(lines); i++) {
+		let col = index(lines[i], ':');
+		if (col > 0) {
+			hdrs[lc(trim(substr(lines[i], 0, col)))] = trim(substr(lines[i], col + 1));
+		}
+	}
+	let clen = int(hdrs['content-length'] || '0');
+	let raw_body = clen > 0 ? substr(buf, hdr_end + 4, clen) : '';
+
+	if (method == 'GET' && path == '/api/events/health') {
+		send_http_json(cli, 200, 'OK', { ok: true, events_dir: cfg.events_dir, port: cfg.listen_port });
+		return;
+	}
+	if (method != 'POST' || path != '/api/events/ingest') {
+		send_http_json(cli, 404, 'Not Found', { ok: false, error: 'not found' });
+		return;
+	}
+	let auth_err = check_auth(cfg, hdrs, raw_body);
+	if (auth_err) {
+		send_http_json(cli, 401, 'Unauthorized', { ok: false, error: auth_err });
+		return;
+	}
+	let parsed = null;
+	try { parsed = json(raw_body); } catch (e) {}
+	if (type(parsed) != 'object') {
+		send_http_json(cli, 400, 'Bad Request', { ok: false, error: 'body must be JSON object' });
+		return;
+	}
+	let res = record_event(cfg, parsed, 'webhook');
+	send_http_json(cli, res.ok ? 200 : 500, res.ok ? 'OK' : 'Internal Server Error', res);
+}
+
+function expire_recordings(cfg) {
+	let now = time();
+	for (let cam, exp in active_rec_until) {
+		if (exp && now >= exp) {
+			patch_mediamtx_record(cfg, cam, false);
+			delete active_rec_until[cam];
+		}
+	}
+}
+
+function main() {
+	let cfg = load_cfg();
+	let srv = socket.listen(cfg.listen_addr, cfg.listen_port, {
+		family: socket.AF_INET,
+		socktype: socket.SOCK_STREAM,
+		reuseaddr: true
+	});
+	if (!srv) {
+		log_msg(`FATAL: cannot listen on ${cfg.listen_addr}:${cfg.listen_port}`);
+		exit(1);
+	}
+	log_msg(`listening on ${cfg.listen_addr}:${cfg.listen_port} (events_dir=${cfg.events_dir})`);
+
+	for (;;) {
+		let ready = socket.poll(1000, [srv, socket.POLLIN]);
+		if (ready && length(ready) > 0) {
+			let cli = srv.accept();
+			if (cli) {
+				handle_client(cfg, cli);
+				cli.close();
+			}
+		}
+		expire_recordings(cfg);
+	}
+}
+
+main();

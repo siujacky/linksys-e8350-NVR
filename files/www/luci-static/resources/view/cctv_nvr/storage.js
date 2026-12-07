@@ -7,6 +7,7 @@
 var callListDisks = rpc.declare({ object: 'luci.cctv_nvr', method: 'list_disks', expect: {} });
 var callDiskAction = rpc.declare({ object: 'luci.cctv_nvr', method: 'disk_action', params: ['action', 'device', 'label'], expect: {} });
 var callServiceAction = rpc.declare({ object: 'luci.cctv_nvr', method: 'service_action', params: ['action'], expect: {} });
+var SR_ONLY_STYLE = 'position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0';
 
 function makeTierCard(title, sub, df) {
 	var mounted = !!(df && df.mounted);
@@ -53,24 +54,28 @@ return view.extend({
 			var ok = !!(res && res.code === 0);
 			ui.addNotification(null, E('pre', {}, (res && res.output) ? res.output : 'Done'), ok ? 'info' : 'danger');
 			if (ok) setTimeout(function() { window.location.reload(); }, 900);
+		}).catch(function(err) {
+			ui.hideModal();
+			ui.addNotification(null, E('p', {}, String(err)), 'danger');
 		});
 	},
 
 	confirmFormat: function(dev, model, sizeStr) {
 		var self = this;
-		var confirmInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': dev, 'style': 'width:180px' });
-		var labelInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': 'NVR_DATA', 'maxlength': '16', 'style': 'width:180px' });
+		var confirmInput = E('input', { 'id': 'nvr-fmt-confirm', 'type': 'text', 'class': 'cbi-input-text', 'placeholder': dev, 'style': 'width:180px' });
+		var labelInput = E('input', { 'id': 'nvr-fmt-label', 'type': 'text', 'class': 'cbi-input-text', 'value': 'NVR_DATA', 'maxlength': '16', 'style': 'width:180px' });
 
 		ui.showModal(_('Erase & Format Drive as ext4'), [
 			E('p', { 'style': 'color:#d70015;font-weight:600' },
 				_('All data on /dev/') + dev + ' (' + model + ', ' + sizeStr + _(') will be permanently erased.')),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Volume Label')), E('td', { 'class': 'td' }, labelInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Type "') + dev + _('" to confirm')), E('td', { 'class': 'td' }, confirmInput)])
+			E('div', { 'class': 'nvr-form-grid', 'style': 'margin-top:10px' }, [
+				E('label', { 'for': 'nvr-fmt-label' }, _('Volume Label')), labelInput,
+				E('label', { 'for': 'nvr-fmt-confirm' }, _('Type "') + dev + _('" to confirm')), confirmInput
 			]),
 			E('div', { 'class': 'right', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
+				E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button-negative',
 					'click': function() {
 						if (confirmInput.value.trim() !== dev) {
@@ -121,15 +126,18 @@ return view.extend({
 					var btns = [];
 					if (!isMounted) {
 						btns.push(E('button', {
+							'type': 'button',
 							'class': 'nvr-btn nvr-btn-primary nvr-btn-sm',
 							'click': function() { self.execDiskAction('mount_ssd', devName, '', 'Mounting as SSD Cache'); }
 						}, _('Mount SSD')));
 						btns.push(E('button', {
+							'type': 'button',
 							'class': 'nvr-btn nvr-btn-soft-blue nvr-btn-sm',
 							'click': function() { self.execDiskAction('mount_hdd', devName, '', 'Mounting as HDD Archive'); }
 						}, _('Mount HDD')));
 					} else {
 						btns.push(E('button', {
+							'type': 'button',
 							'class': 'nvr-btn nvr-btn-sm',
 							'click': function() {
 								if (!confirm('Safely stop recording and unmount /dev/' + devName + '?')) return;
@@ -139,11 +147,13 @@ return view.extend({
 					}
 					if (isHdd) {
 						btns.push(E('button', {
+							'type': 'button',
 							'class': 'nvr-btn nvr-btn-sm',
 							'click': function() { self.execDiskAction('spindown', devName, '', 'Spinning down HDD'); }
 						}, _('Sleep HDD')));
 					}
 					btns.push(E('button', {
+						'type': 'button',
 						'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
 						'click': function() { self.confirmFormat(devName, model, sizeStr); }
 					}, _('Format ext4')));
@@ -173,14 +183,20 @@ return view.extend({
 				});
 			});
 
-			driveBody = E('div', { 'class': 'nvr-table-wrap' }, E('table', { 'class': 'nvr-table' }, [
+			driveBody = E('div', {
+				'class': 'nvr-table-wrap',
+				'tabindex': '0',
+				'role': 'region',
+				'aria-label': _('Detected eSATA and USB 3.0 drives')
+			}, E('table', { 'class': 'nvr-table' }, [
+				E('caption', { 'style': SR_ONLY_STYLE }, _('Detected external eSATA and USB 3.0 storage drives')),
 				E('thead', {}, E('tr', {}, [
-					E('th', {}, _('Device')),
-					E('th', {}, _('Drive & Bus')),
-					E('th', {}, _('Capacity / FS')),
-					E('th', {}, _('Mount')),
-					E('th', {}, _('Power & SMART')),
-					E('th', {}, _('Actions'))
+					E('th', { 'scope': 'col' }, _('Device')),
+					E('th', { 'scope': 'col' }, _('Drive & Bus')),
+					E('th', { 'scope': 'col' }, _('Capacity / FS')),
+					E('th', { 'scope': 'col' }, _('Mount')),
+					E('th', { 'scope': 'col' }, _('Power & SMART')),
+					E('th', { 'scope': 'col' }, _('Actions'))
 				])),
 				E('tbody', {}, rows)
 			]));
@@ -193,10 +209,10 @@ return view.extend({
 					E('p', { 'class': 'nvr-hero-sub' }, _('Seamless Single Folder (mergerfs) · SSD Hot Cache + Sleeping HDD Archive · Non-Waking SMART'))
 				]),
 				E('div', { 'class': 'nvr-hero-actions' }, [
-					E('button', { 'class': 'nvr-btn nvr-btn-primary', 'click': function() { self.execPoolAction('pool_mount', 'Remounting Seamless Pool'); } }, _('Remount Pool')),
-					E('button', { 'class': 'nvr-btn', 'click': function() { self.execPoolAction('run_tier', 'Moving SSD -> HDD'); } }, _('Move SSD → HDD')),
-					E('button', { 'class': 'nvr-btn', 'click': function() { self.execPoolAction('rescan_disks', 'Rescanning eSATA & USB drives'); } }, _('Rescan Drives')),
-					E('button', { 'class': 'nvr-btn', 'click': function() { window.location.reload(); } }, _('Refresh'))
+					E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-primary', 'click': function() { self.execPoolAction('pool_mount', 'Remounting Seamless Pool'); } }, _('Remount Pool')),
+					E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': function() { self.execPoolAction('run_tier', 'Moving SSD -> HDD'); } }, _('Move SSD → HDD')),
+					E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': function() { self.execPoolAction('rescan_disks', 'Rescanning eSATA & USB drives'); } }, _('Rescan Drives')),
+					E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': function() { window.location.reload(); } }, _('Refresh'))
 				])
 			]),
 
@@ -213,6 +229,7 @@ return view.extend({
 						E('p', { 'class': 'nvr-card-sub' }, _('SMART checks use "-n standby" so sleeping archive hard drives are never woken up'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
 						'click': function() {
 							if (!confirm('Stop MediaMTX and unmount the Seamless Pool (/mnt/nvr)?')) return;

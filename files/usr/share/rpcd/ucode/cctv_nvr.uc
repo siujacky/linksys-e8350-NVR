@@ -2,7 +2,7 @@
 'use strict';
 
 import { cursor } from 'uci';
-import { popen, open, readfile, writefile, stat, lsdir, unlink, mkdir, realpath } from 'fs';
+import { popen, open, readfile, writefile, stat, lstat, lsdir, unlink, mkdir, realpath, rename, chmod } from 'fs';
 import { sha1, md5 } from 'digest';
 import * as socket from 'socket';
 
@@ -143,6 +143,28 @@ function valid_camlan_ip(ip) {
 	return (oct >= 2 && oct <= 254);
 }
 
+function valid_private_cam_ip(ip) {
+	if (type(ip) != 'string') return false;
+	let m = match(ip, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	if (!m) return false;
+	let a = int(m[1]);
+	let b = int(m[2]);
+	let c = int(m[3]);
+	let d = int(m[4]);
+	if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+	if (`${a}.${b}.${c}.${d}` != ip) return false;
+	if (a == 10) return !(b == 0 && c == 0 && d == 0) && !(b == 255 && c == 255 && d == 255);
+	if (a == 172 && b >= 16 && b <= 31) return !(b == 16 && c == 0 && d == 0) && !(b == 31 && c == 255 && d == 255);
+	if (a == 192 && b == 168) return !(c == 0 && d == 0) && !(c == 255 && d == 255);
+	return false;
+}
+
+function extract_ip_from_source(src) {
+	if (type(src) != 'string' || !src) return '';
+	let m = match(src, /:[/][/]([^/@]*@)?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)([:/?]|$)/);
+	return (m && valid_private_cam_ip(m[2])) ? m[2] : '';
+}
+
 function source_has_ip(src, ip) {
 	let pos = index(src, ip);
 	if (pos < 0) return false;
@@ -222,8 +244,8 @@ function dechunk_http(body) {
 		let crlf = index(body, '\r\n', pos);
 		if (crlf < 0) break;
 		let sz_line = trim(split(substr(body, pos, crlf - pos), ';')[0] || '0');
-		let sz = int('0x' + sz_line);
-		if (sz <= 0) break;
+		let sz = hex(sz_line);
+		if (!sz || sz <= 0) break;
 		out += substr(body, crlf + 2, sz);
 		pos = crlf + 2 + sz + 2;
 	}
@@ -243,8 +265,9 @@ function http_request_raw(method, host, port, path, content_type, body, headers_
 		return { status: 0, headers: '', body: '' };
 	}
 	let b = body || '';
+	let host_hdr = (port == 80) ? host : `${host}:${port}`;
 	let req = `${method} ${path} HTTP/1.1\r\n` +
-		`Host: ${host}:${port}\r\n` +
+		`Host: ${host_hdr}\r\n` +
 		`Connection: close\r\n`;
 	if (method == 'POST') {
 		req += `Content-Type: ${content_type || 'application/x-www-form-urlencoded'}\r\n`;
@@ -283,7 +306,7 @@ function build_digest_auth(www_hdr, method, uri, user, pass) {
 	if (!rm || !nm) return null;
 	let realm = rm[1];
 	let nonce = nm[1];
-	let qm = match(www_hdr, /qop="([^"]+)"/);
+	let qm = match(www_hdr, /qop="([^"]+)"/) || match(www_hdr, /qop=([^,[:space:]]+)/);
 	let om = match(www_hdr, /opaque="([^"]+)"/);
 	let ha1 = md5(`${user}:${realm}:${pass}`);
 	let ha2 = md5(`${method}:${uri}`);
@@ -302,7 +325,7 @@ function build_digest_auth(www_hdr, method, uri, user, pass) {
 }
 
 function cctv_sd_http(method, ip, path, form_body, user, pass, timeout_ms) {
-	if (!valid_camlan_ip(ip)) return { status: 0, headers: '', body: '', json: null };
+	if (!valid_private_cam_ip(ip)) return { status: 0, headers: '', body: '', json: null };
 	let extra = (method == 'POST') ? 'X-CCTV-Request: 1\r\n' : '';
 	let ct = 'application/x-www-form-urlencoded';
 	let res = http_request_raw(method, ip, 80, path, ct, form_body || '', extra, timeout_ms || 3000);
@@ -318,6 +341,57 @@ function cctv_sd_http(method, ip, path, form_body, user, pass, timeout_ms) {
 			res = http_request_raw(method, ip, 80, path, ct, form_body || '', extra + `Authorization: Basic ${bauth}\r\n`, timeout_ms || 3000);
 		}
 	}
+	let parsed = null;
+	if (length(res.body) > 1 && substr(trim(res.body), 0, 1) == '{') {
+		try { parsed = json(res.body); } catch (e) {}
+	}
+	res.json = parsed;
+	return res;
+}
+
+function extract_thingino_cookie(hdrs) {
+	for (let ln in split(hdrs || '', /\r?\n/)) {
+		if (!match(lc(ln), /^set-cookie:/)) continue;
+		let m = match(ln, /thingino_session=([^;[:space:]]+)/);
+		if (m && length(m[1]) > 0) return m[1];
+	}
+	return '';
+}
+
+function thingino_login_cookie(ip, port, user, pass, timeout_ms) {
+	let p = port || 80;
+	let host_hdr = (p == 80) ? ip : `${ip}:${p}`;
+	let extra = `Origin: http://${host_hdr}\r\nX-Requested-With: XMLHttpRequest\r\n`;
+	// Thingino /x/login.cgi expects JSON with base64-encoded password
+	let json_body = sprintf('%J', {
+		username: user || 'root',
+		password: b64enc(pass || ''),
+		encoding: 'base64'
+	});
+	let r = http_request_raw('POST', ip, p, '/x/login.cgi', 'application/json', json_body, extra, timeout_ms || 3000);
+	let ck = extract_thingino_cookie(r.headers);
+	if (ck) return ck;
+	// Fallback to form-urlencoded for older/custom login handlers
+	let body = form_encode_obj({ username: user || 'root', password: pass || '' });
+	let r2 = http_request_raw('POST', ip, p, '/x/login.cgi', 'application/x-www-form-urlencoded', body, extra, timeout_ms || 3000);
+	return extract_thingino_cookie(r2.headers);
+}
+
+function thingino_http(method, ip, path, body, content_type, api_key, user, pass, timeout_ms, port) {
+	if (!valid_private_cam_ip(ip)) return { status: 0, headers: '', body: '', json: null };
+	let p = port || 80;
+	let to = timeout_ms || 3000;
+	let host_hdr = (p == 80) ? ip : `${ip}:${p}`;
+	let extra = `Origin: http://${host_hdr}\r\nX-Requested-With: XMLHttpRequest\r\n`;
+	if (api_key && length(api_key) > 0) {
+		extra += `X-API-Key: ${api_key}\r\n`;
+	} else if (user || pass) {
+		let cookie = thingino_login_cookie(ip, p, user || 'root', pass || '', to);
+		if (cookie) {
+			extra += `Cookie: thingino_session=${cookie}\r\n`;
+		}
+	}
+	let res = http_request_raw(method, ip, p, path, content_type || 'application/x-www-form-urlencoded', body || '', extra, to);
 	let parsed = null;
 	if (length(res.body) > 1 && substr(trim(res.body), 0, 1) == '{') {
 		try { parsed = json(res.body); } catch (e) {}
@@ -383,17 +457,20 @@ function load_managed_cam(section) {
 	if (!sec || sec['.type'] != 'camera') return null;
 	let ip = sec.cam_ip || '';
 	if (!ip && sec.source) {
-		let m = match(sec.source, /@?(10\.10\.20\.\d{1,3})/);
-		if (m) ip = m[1];
+		ip = extract_ip_from_source(sec.source);
 	}
-	if (!valid_camlan_ip(ip)) return null;
+	if (!valid_private_cam_ip(ip)) return null;
 	return {
 		section: section,
 		name: sec.name || section,
 		ip: ip,
-		user: sec.cam_user || 'admin',
+		port: int(sec.cam_port || '80') || 80,
+		user: sec.cam_user || (sec.cam_type == 'thingino' ? 'root' : 'admin'),
 		pass: sec.cam_pass || '',
+		api_key: sec.cam_api_key || '',
+		cam_model: sec.cam_model || '',
 		cam_type: sec.cam_type || '',
+		enabled: (sec.enabled == '1'),
 		managed: (sec.cam_managed == '1'),
 		webui_locked: (sec.cam_webui_locked == '1')
 	};
@@ -720,7 +797,7 @@ function build_nginx_proxy_conf(slug, mac, ip, cport) {
 	conf += `	proxy_redirect ~^https?://[^/]+(/.*)$ ${base}$1;\n`;
 	conf += `	proxy_redirect / ${base}/;\n`;
 	conf += `	sub_filter_once off;\n`;
-	conf += `	sub_filter_types text/css application/javascript text/javascript;\n`;
+	conf += `	sub_filter_types text/html text/css application/javascript text/javascript;\n`;
 	conf += `	sub_filter '<head>' '${shim}';\n`;
 	conf += `	sub_filter 'href="/' 'href="${base}/';\n`;
 	conf += `	sub_filter 'src="/' 'src="${base}/';\n`;
@@ -810,6 +887,392 @@ function read_proc_rss_kb(proc_name) {
 	return total;
 }
 /* TELEMETRY_HELPERS_END */
+
+/* FIRMWARE_OTA_HELPERS_START */
+const FW_UPLOAD_TMP = '/tmp/nvr_cam_fw.upload';
+const FW_JOB_LOCK   = '/tmp/nvr_fw_job.lock';
+const FW_JOB_REQ    = '/tmp/nvr_fw_job_req.json';
+const FW_JOB_STATE  = '/tmp/nvr_fw_job.json';
+const FW_JOB_LOG    = '/tmp/nvr_fw_job.log';
+const FW_WORKER_BIN = '/usr/libexec/cctv-nvr-ota-worker';
+
+const SWANN_AB_MAX_BYTES     = 3473408;
+const SWANN_LEGACY_MAX_BYTES = 2097152;
+const THINGINO_ROOTFS_MAX    = 5898240;
+const THINGINO_FULL_BYTES    = 8388608;
+const THINGINO_DEFAULT_MODEL = 'cinnado_d1_t23n_sc2331_atbm6012bx';
+
+function valid_fw_id(id) {
+	return (type(id) == 'string' && match(id, /^[A-Za-z0-9_-]{1,48}$/) != null);
+}
+
+function get_fw_store_dir() {
+	let cfg = get_mounts();
+	let pool = cfg.pool || '/mnt/nvr';
+	if (is_mounted(pool)) {
+		let dir = pool + '/.fw_store';
+		mkdir(dir, 0755);
+		let st = stat(dir);
+		if (st && st.type == 'directory') return dir;
+	}
+	let fb = '/tmp/nvr_fw_store';
+	mkdir(fb, 0755);
+	return fb;
+}
+
+function dir_free_mb(dir) {
+	let r = run_cmd(`df -kP ${sh_quote(dir)}`);
+	let lines = split(trim(r.output || ''), '\n');
+	if (length(lines) < 2) return 0;
+	let cols = split(trim(lines[1]), /[[:space:]]+/);
+	let avail_kb = int(cols[3] || '0');
+	return int(avail_kb / 1024);
+}
+
+function fw_read_catalog(store_dir) {
+	let raw = readfile(store_dir + '/catalog.json');
+	if (!raw || length(trim(raw)) == 0) return [];
+	try {
+		let arr = json(raw);
+		if (type(arr) == 'array') return arr;
+	} catch (e) {}
+	return [];
+}
+
+function fw_write_catalog(store_dir, items) {
+	let tmp = store_dir + '/catalog.json.tmp';
+	let dst = store_dir + '/catalog.json';
+	if (!writefile(tmp, sprintf('%.2J\n', items))) return false;
+	chmod(tmp, 0644);
+	return !!rename(tmp, dst);
+}
+
+function fw_copy_file_stream(src, dst, expected_size) {
+	let fin = open(src, 'r');
+	if (!fin) return false;
+	let tmp = dst + '.tmp';
+	let fout = open(tmp, 'w');
+	if (!fout) {
+		fin.close();
+		return false;
+	}
+	let total = 0;
+	let ok = true;
+	while (true) {
+		let chunk = fin.read(65536);
+		if (chunk == null) { ok = false; break; }
+		if (length(chunk) == 0) break;
+		let w = fout.write(chunk);
+		if (w == null || w != length(chunk)) { ok = false; break; }
+		total += w;
+	}
+	fin.close();
+	fout.close();
+	if (!ok || total != expected_size) {
+		unlink(tmp);
+		return false;
+	}
+	chmod(tmp, 0644);
+	if (!rename(tmp, dst)) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function fw_sanitize_str(s, max_len) {
+	let raw = trim(sprintf('%s', s || ''));
+	let out = '';
+	let n = length(raw);
+	if (n > max_len) n = max_len;
+	for (let i = 0; i < n; i++) {
+		let ch = substr(raw, i, 1);
+		let c = ord(ch);
+		out += (c < 32 || c == 127) ? ' ' : ch;
+	}
+	return trim(out);
+}
+
+function fw_inspect_image(file_path, filename, platform_hint, target_model_arg) {
+	let lst = lstat(file_path);
+	if (!lst || lst.type != 'file') {
+		return { ok: false, error: 'Uploaded file missing or not a regular file.' };
+	}
+	let sz = lst.size || 0;
+	if (sz < 96) {
+		return { ok: false, error: `Uploaded file is too small (${sz} B, minimum 96 B).` };
+	}
+	if (sz > 16777216) {
+		return { ok: false, error: `Uploaded file exceeds 16 MiB maximum (${sz} B).` };
+	}
+	let fh = open(file_path, 'r');
+	if (!fh) {
+		return { ok: false, error: 'Failed to open uploaded file for header inspection.' };
+	}
+	let hdr = fh.read(96);
+	if (!hdr || length(hdr) < 96) {
+		fh.close();
+		return { ok: false, error: 'Failed to read 96-byte firmware header.' };
+	}
+	let magic0 = lc(hexenc(substr(hdr, 0, 4)));
+	let hint = lc(trim(platform_hint || 'auto'));
+	let clean_model = replace(trim(target_model_arg || ''), /[^A-Za-z0-9._-]/g, '');
+
+	// 1. Thingino T23 full 8 MiB SPI NOR image
+	if (magic0 == '06050403' && sz == THINGINO_FULL_BYTES) {
+		let k_magic = '';
+		let r_magic = '';
+		if (fh.seek(0x50000, 0)) {
+			let kb = fh.read(4);
+			if (kb && length(kb) == 4) k_magic = lc(hexenc(kb));
+		}
+		if (fh.seek(0x1E0000, 0)) {
+			let rb = fh.read(4);
+			if (rb && length(rb) == 4) r_magic = lc(hexenc(rb));
+		}
+		fh.close();
+		if (k_magic != '27051956' || r_magic != '68737173') {
+			return {
+				ok: false,
+				error: `Invalid 8 MiB full flash layout (kernel@0x50000=0x${k_magic || 'none'}, rootfs@0x1E0000=0x${r_magic || 'none'}).`
+			};
+		}
+		if (hint == 'swann-se3kpt') {
+			return { ok: false, error: 'Detected 8 MiB Thingino T23 full SPI image, which does not match platform hint swann-se3kpt.' };
+		}
+		return {
+			ok: true,
+			platform: 'thingino-t23',
+			mode: 'full',
+			target_model: clean_model || THINGINO_DEFAULT_MODEL,
+			size: sz,
+			legacy_ok: false
+		};
+	}
+
+	fh.close();
+
+	// 2. SquashFS v4 Little-Endian image ('hsqs' = 68737173)
+	if (magic0 == '68737173') {
+		// Check high 32 bits of LE uint64 bytes_used at offset 44..47 are zero (files <= 16 MiB)
+		let hi = ord(substr(hdr, 44, 1)) + ord(substr(hdr, 45, 1)) + ord(substr(hdr, 46, 1)) + ord(substr(hdr, 47, 1));
+		let bytes_used = ord(substr(hdr, 40, 1)) +
+			(ord(substr(hdr, 41, 1)) * 256) +
+			(ord(substr(hdr, 42, 1)) * 65536) +
+			(ord(substr(hdr, 43, 1)) * 16777216);
+		if (hi != 0 || bytes_used < 96 || bytes_used > sz) {
+			return {
+				ok: false,
+				error: `Corrupt SquashFS superblock (bytes_used=${bytes_used}, file_size=${sz}).`
+			};
+		}
+
+		let is_thingino = (hint == 'thingino-t23') ||
+			(hint == 'auto' && (sz > SWANN_AB_MAX_BYTES || match(lc(filename || ''), /thingino|cinnado|t23/) != null));
+
+		if (is_thingino) {
+			if (sz > THINGINO_ROOTFS_MAX) {
+				return {
+					ok: false,
+					error: `Thingino T23 rootfs image too large (${sz} B > ${THINGINO_ROOTFS_MAX} B max).`
+				};
+			}
+			return {
+				ok: true,
+				platform: 'thingino-t23',
+				mode: 'rootfs',
+				target_model: clean_model || THINGINO_DEFAULT_MODEL,
+				size: sz,
+				legacy_ok: false
+			};
+		}
+
+		if (hint != 'auto' && hint != 'swann-se3kpt') {
+			return { ok: false, error: `Unsupported platform_hint "${hint}".` };
+		}
+		if (sz > SWANN_AB_MAX_BYTES) {
+			return {
+				ok: false,
+				error: `Swann SE3KPT SquashFS image too large (${sz} B > ${SWANN_AB_MAX_BYTES} B max).`
+			};
+		}
+		return {
+			ok: true,
+			platform: 'swann-se3kpt',
+			mode: 'squashfs',
+			target_model: clean_model || 'SWIFI-SE3KPT',
+			size: sz,
+			legacy_ok: (sz <= SWANN_LEGACY_MAX_BYTES)
+		};
+	}
+
+	return {
+		ok: false,
+		error: `Unrecognized firmware header magic 0x${magic0} (${sz} B). Expected SquashFS v4 LE (.sq/.squashfs) or 8 MiB Thingino full flash (.bin).`
+	};
+}
+
+function is_fw_job_running() {
+	let raw = readfile(FW_JOB_LOCK);
+	if (!raw) return false;
+	let pid = trim(raw);
+	if (!match(pid, /^[0-9]+$/)) return false;
+	let st = stat(`/proc/${pid}`);
+	if (!st) return false;
+	let cmd = readfile(`/proc/${pid}/cmdline`) || '';
+	if (index(cmd, 'cctv-nvr-ota-worker') >= 0 || index(cmd, 'ucode') >= 0) return true;
+	return false;
+}
+
+function read_fw_job_state() {
+	let raw = readfile(FW_JOB_STATE);
+	if (!raw || length(trim(raw)) == 0) return null;
+	try {
+		return json(raw);
+	} catch (e) {}
+	return null;
+}
+
+function read_fw_job_log_tail() {
+	let raw = readfile(FW_JOB_LOG) || '';
+	if (length(raw) == 0) return '';
+	if (length(raw) > 16384) {
+		raw = substr(raw, length(raw) - 16384);
+		let nl = index(raw, '\n');
+		if (nl >= 0) raw = substr(raw, nl + 1);
+	}
+	let lines = split(raw, '\n');
+	if (length(lines) > 120) {
+		lines = slice(lines, length(lines) - 120);
+	}
+	return join('\n', lines);
+}
+
+function fw_probe_swann_cam(cam) {
+	let ai_r = cctv_sd_http('GET', cam.ip, '/api/adopt/info', '', '', '', 2000);
+	if (ai_r.status == 401 && cam.pass) {
+		ai_r = cctv_sd_http('GET', cam.ip, '/api/adopt/info', '', cam.user, cam.pass, 2000);
+	}
+	let ota_r = cctv_sd_http('GET', cam.ip, '/api/ota/status', '', cam.user, cam.pass, 2500);
+	let ai = (ai_r.status == 200 && ai_r.json) ? ai_r.json : null;
+	let ota = (ota_r.status == 200 && ota_r.json) ? ota_r.json : null;
+	let online = !!(ai || ota);
+	let running_slot = (ota && ota.running_slot) ? sprintf('%s', ota.running_slot) : '';
+	let slot_ver = (ota && running_slot == 'b') ? (ota.ver_b || '') : ((ota && running_slot == 'a') ? (ota.ver_a || '') : '');
+	let slot_sha = (ota && running_slot == 'b') ? (ota.sha_b || '') : ((ota && running_slot == 'a') ? (ota.sha_a || '') : '');
+	let cur_ver = (ota && ota.fw_version) || (ai && ai.fw_version) || slot_ver || (ai && ai.firmware) || '';
+	let cur_sha = (ota && ota.fw_sha256) || (ai && ai.fw_sha256) || slot_sha || '';
+	let ab_mode = !!(ota && ota.ab_mode);
+	let ota_mode = ota ? (ota.ota_mode || (ab_mode ? 'ab_slots' : 'legacy_mtd3_unavailable')) : (online ? 'unknown' : 'offline');
+	let max_b = (ota && ota.max_ota_bytes != null) ? int(ota.max_ota_bytes) : (ab_mode ? SWANN_AB_MAX_BYTES : SWANN_LEGACY_MAX_BYTES);
+
+	return {
+		section: cam.section,
+		name: cam.name,
+		ip: cam.ip,
+		enabled: cam.enabled,
+		cam_type: cam.cam_type || 'cctv_sd',
+		platform: 'swann-se3kpt',
+		model: (ai && ai.model) || (ota && ota.model) || cam.cam_model || 'SWIFI-SE3KPT',
+		model_name: (ai && ai.model) || 'Swann SWIFI-SE3KPT',
+		current_version: sprintf('%s', cur_ver),
+		current_sha256: lc(sprintf('%s', cur_sha)),
+		ota_mode: ota_mode,
+		ota_supported: (ota_mode == 'ab_slots' || ota_mode == 'legacy_mtd3'),
+		ab_mode: ab_mode,
+		running_slot: running_slot,
+		active_slot: (ota && ota.active_slot) ? sprintf('%s', ota.active_slot) : '',
+		try_slot: (ota && ota.try_slot) ? sprintf('%s', ota.try_slot) : '',
+		try_left: (ota && ota.try_left != null) ? int(ota.try_left) : 0,
+		max_ota_bytes: max_b,
+		online: online,
+		managed: cam.managed,
+		webui_locked: cam.webui_locked,
+		http_status: ota_r.status || ai_r.status || 0,
+		error: online ? ((ota_r.status != 200 && ota_r.status != 0) ? `OTA status HTTP ${ota_r.status}` : '') : 'Camera unreachable'
+	};
+}
+
+function fw_probe_thingino_cam(cam) {
+	let r = thingino_http('GET', cam.ip, '/x/json-ota.cgi', '', '', cam.api_key, cam.user, cam.pass, 3000, cam.port);
+	let j = (r.status == 200 && r.json && r.json.ok !== false) ? r.json : null;
+	let online = !!j;
+	return {
+		section: cam.section,
+		name: cam.name,
+		ip: cam.ip,
+		enabled: cam.enabled,
+		cam_type: 'thingino',
+		platform: 'thingino-t23',
+		model: (j && j.model) || cam.cam_model || THINGINO_DEFAULT_MODEL,
+		model_name: (j && j.model_name) || cam.cam_model || 'Thingino T23',
+		current_version: (j && (j.fw_version || j.firmware)) ? sprintf('%s', j.fw_version || j.firmware) : '',
+		current_sha256: (j && j.fw_sha256) ? lc(sprintf('%s', j.fw_sha256)) : '',
+		ota_mode: 'sysupgrade',
+		ota_supported: online ? (j.ota_supported !== false) : true,
+		ota_modes: (j && type(j.ota_modes) == 'array') ? j.ota_modes : ['rootfs', 'full'],
+		flash_bytes: (j && j.flash_bytes != null) ? int(j.flash_bytes) : THINGINO_FULL_BYTES,
+		rootfs_bytes: (j && j.rootfs_bytes != null) ? int(j.rootfs_bytes) : THINGINO_ROOTFS_MAX,
+		free_tmp_bytes: (j && j.free_tmp_bytes != null) ? int(j.free_tmp_bytes) : 0,
+		busy: !!(j && j.busy),
+		online: online,
+		http_status: r.status || 0,
+		error: online ? '' : ((r.status == 401 || r.status == 403) ? `Authentication failed (HTTP ${r.status})` : (r.status ? `HTTP ${r.status}` : 'Camera unreachable'))
+	};
+}
+/* FIRMWARE_OTA_HELPERS_END */
+
+function utc_date_str(ts) {
+	let tm = gmtime(ts);
+	return sprintf('%04d-%02d-%02d', tm.year, tm.mon, tm.mday);
+}
+
+function utc_iso_str(ts) {
+	let tm = gmtime(ts);
+	return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec);
+}
+
+function resolve_events_dir(cfg) {
+	let cands = [cfg.pool, cfg.ssd, cfg.hdd];
+	for (let m in cands) {
+		if (!m || !stat(m)) continue;
+		let r = run_cmd(`mountpoint -q ${sh_quote(m)} && echo 1`);
+		if (trim(r.output || '') == '1') return m + '/events';
+	}
+	return '/tmp/nvr_events';
+}
+
+function list_event_dates(edir) {
+	let out = [];
+	let entries = lsdir(edir);
+	if (!entries) return out;
+	for (let fn in entries) {
+		let m = match(fn, /^([0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl$/);
+		if (m) push(out, m[1]);
+	}
+	sort(out, (a, b) => (a < b ? 1 : -1));
+	return out;
+}
+
+function read_events_day(edir, date_str, cam_filter, type_filter, lim) {
+	let out = [];
+	if (!date_str || !match(date_str, /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)) return out;
+	let raw = readfile(`${edir}/${date_str}.jsonl`);
+	if (!raw) return out;
+	let lines = split(raw, '\n');
+	for (let i = length(lines) - 1; i >= 0; i--) {
+		let ln = trim(lines[i] || '');
+		if (!ln) continue;
+		let ev = null;
+		try { ev = json(ln); } catch (e) {}
+		if (type(ev) != 'object' || !ev.camera) continue;
+		if (cam_filter && ev.camera != cam_filter) continue;
+		if (type_filter && lc(ev.type || '') != type_filter) continue;
+		push(out, ev);
+		if (length(out) >= lim) break;
+	}
+	return out;
+}
 
 const methods = {
 	status: {
@@ -1351,6 +1814,7 @@ const methods = {
 			run_cmd(`uci set cctv_nvr.${name}.name=${sh_quote(name)}`);
 			run_cmd(`uci set cctv_nvr.${name}.source=${sh_quote(main_src)}`);
 			run_cmd(`uci set cctv_nvr.${name}.transport='tcp'`);
+			if (rec == '1') { let _b = replace(lc(name), /[_-]sub$/, ''); let _u = cursor(); let _all = _u.get_all("cctv_nvr") || {}; for (let _sn, _sc in _all) { if (_sc[".type"] != "camera" || _sn == name) continue; let _cn = _sc.name || _sn; if (replace(lc(_cn), /[_-]sub$/, '') == _b && _sc.record == "1") run_cmd(`uci set cctv_nvr.${_sn}.record=0`); } _u.unload(); }
 			run_cmd(`uci set cctv_nvr.${name}.record=${rec}`);
 			run_cmd(`uci set cctv_nvr.${name}.storage=${sh_quote(storage)}`);
 			run_cmd(`uci set cctv_nvr.${name}.segment='10m'`);
@@ -2612,10 +3076,16 @@ const methods = {
 			}
 			if (length(out_files) > 400) out_files = slice(out_files, 0, 400);
 
+			// 3. Load captured camera events (webhooks + ONVIF PullPoint) for this camera & date
+			let ev_dir = resolve_events_dir(cfg);
+			let ev_day = date_filter || (length(avail_dates) > 0 ? avail_dates[0] : utc_date_str(time()));
+			let day_events = read_events_day(ev_dir, ev_day, cam, '', 200);
+
 			return {
 				camera: cam,
 				cameras: cams,
 				spans: spans,
+				events: day_events,
 				files: out_files,
 				dates: avail_dates,
 				tz_offset: tz_iso,
@@ -2627,6 +3097,67 @@ const methods = {
 				},
 				now_epoch: time()
 			};
+		}
+	},
+
+	list_events: {
+		args: { date: 'string', camera: 'string', type: 'string', limit: 100 },
+		call: function(req) {
+			let cfg = get_mounts();
+			let edir = resolve_events_dir(cfg);
+			let date_str = trim(req.args.date || '');
+			let cam = trim(req.args.camera || '');
+			let etype = lc(trim(req.args.type || ''));
+			let lim = int(req.args.limit || 100);
+			if (lim < 1) lim = 50;
+			if (lim > 300) lim = 300;
+
+			let dates = list_event_dates(edir);
+			if (!date_str || !match(date_str, /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)) {
+				date_str = length(dates) > 0 ? dates[0] : utc_date_str(time());
+			}
+			let events = read_events_day(edir, date_str, cam, etype, lim);
+			return {
+				ok: true,
+				date: date_str,
+				dates: dates,
+				events_dir: edir,
+				playback_port: cfg.playback_port,
+				events: events
+			};
+		}
+	},
+
+	ingest_test_event: {
+		args: { camera: 'string', type: 'string', detail: 'string' },
+		call: function(req) {
+			let cfg = get_mounts();
+			let edir = resolve_events_dir(cfg);
+			mkdir(edir, 0755);
+			let now = time();
+			let cam = replace(trim(req.args.camera || 'cam1'), /[^A-Za-z0-9_-]/g, '_');
+			if (!cam) cam = 'cam1';
+			let etype = lc(trim(req.args.type || 'doorbell'));
+			if (!match(etype, /^(doorbell|motion|person|sound|test)$/)) etype = 'test';
+			let detail = substr(replace(trim(req.args.detail || 'LuCI test event'), /[\r\n]+/g, ' '), 0, 160);
+			let day = utc_date_str(now);
+			let ev = {
+				id: sprintf('%d-test', now),
+				ts: now,
+				iso: utc_iso_str(now),
+				camera: cam,
+				type: etype,
+				source: 'luci_test',
+				detail: detail,
+				snapshot: '',
+				clip_start: utc_iso_str(now - 10),
+				clip_duration: 30
+			};
+			let fh = open(`${edir}/${day}.jsonl`, 'a');
+			if (!fh) return { ok: false, error: 'Cannot write event log in ' + edir };
+			fh.write(sprintf('%J\n', ev));
+			fh.close();
+			return { ok: true, event: ev, events_dir: edir };
 		}
 	},
 
@@ -2767,6 +3298,479 @@ const methods = {
 			run_cmd(`uci set cctv_nvr.main.custom_yaml=${en} && uci commit cctv_nvr`);
 			let r = run_cmd('/etc/init.d/mediamtx restart');
 			return { code: r.code, output: (r.code == 0) ? 'Saved /etc/mediamtx/mediamtx.custom.yml and reloaded MediaMTX.' : r.output };
+		}
+	},
+
+	fw_list_library: {
+		call: function() {
+			let store_dir = get_fw_store_dir();
+			let catalog = fw_read_catalog(store_dir);
+			let out = [];
+			for (let img in catalog) {
+				if (!img || !valid_fw_id(img.id)) continue;
+				let fp = `${store_dir}/${img.id}.img`;
+				let st = stat(fp);
+				push(out, {
+					id: img.id,
+					platform: img.platform || '',
+					mode: img.mode || '',
+					target_model: img.target_model || '',
+					version: img.version || '',
+					filename: img.filename || '',
+					size: img.size || (st ? st.size : 0),
+					sha256: img.sha256 || '',
+					uploaded_at: img.uploaded_at || 0,
+					recommended: !!img.recommended,
+					legacy_ok: !!img.legacy_ok,
+					notes: img.notes || '',
+					file_exists: !!(st && st.type == 'file')
+				});
+			}
+			sort(out, (a, b) => (b.uploaded_at || 0) - (a.uploaded_at || 0));
+			return {
+				ok: true,
+				store_dir: store_dir,
+				free_mb: dir_free_mb(store_dir),
+				images: out
+			};
+		}
+	},
+
+	fw_register_upload: {
+		args: {
+			tmp_path: 'string',
+			filename: 'string',
+			version: 'string',
+			platform_hint: 'string',
+			target_model: 'string',
+			notes: 'string'
+		},
+		call: function(req) {
+			let tmp_path = trim(req.args.tmp_path || '');
+			if (tmp_path != FW_UPLOAD_TMP) {
+				return { ok: false, error: `Invalid upload path (must be ${FW_UPLOAD_TMP}).` };
+			}
+			let filename = fw_sanitize_str(req.args.filename || 'firmware.bin', 120);
+			filename = replace(filename, /^.*[\/\\]/, '');
+			let version = fw_sanitize_str(req.args.version || '', 64);
+			let hint = trim(req.args.platform_hint || 'auto');
+			let target_model = trim(req.args.target_model || '');
+			let notes = fw_sanitize_str(req.args.notes || '', 240);
+
+			let info = fw_inspect_image(FW_UPLOAD_TMP, filename, hint, target_model);
+			if (!info.ok) {
+				unlink(FW_UPLOAD_TMP);
+				return { ok: false, error: info.error };
+			}
+
+			let sh_r = run_cmd(`/usr/bin/sha256sum ${sh_quote(FW_UPLOAD_TMP)}`);
+			let sha_m = match(trim(sh_r.output || ''), /^([0-9a-fA-F]{64})/);
+			if (sh_r.code != 0 || !sha_m) {
+				unlink(FW_UPLOAD_TMP);
+				return { ok: false, error: 'Failed to compute SHA-256 checksum.' };
+			}
+			let sha256 = lc(sha_m[1]);
+			let store_dir = get_fw_store_dir();
+			let id = sprintf('fw_%d_%s', time(), substr(sha256, 0, 10));
+			if (!valid_fw_id(id)) {
+				unlink(FW_UPLOAD_TMP);
+				return { ok: false, error: 'Internal firmware ID validation error.' };
+			}
+			let dest_path = `${store_dir}/${id}.img`;
+
+			if (!fw_copy_file_stream(FW_UPLOAD_TMP, dest_path, info.size)) {
+				unlink(FW_UPLOAD_TMP);
+				return { ok: false, error: `Failed to store firmware image in ${store_dir}.` };
+			}
+			unlink(FW_UPLOAD_TMP);
+
+			if (!version) {
+				let v_guess = replace(filename, /\.(sq|squashfs|bin|img)$/i, '');
+				version = fw_sanitize_str(v_guess || id, 64);
+			}
+
+			let entry = {
+				id: id,
+				platform: info.platform,
+				mode: info.mode,
+				target_model: info.target_model,
+				version: version,
+				filename: filename,
+				size: info.size,
+				sha256: sha256,
+				uploaded_at: time(),
+				recommended: false,
+				legacy_ok: !!info.legacy_ok,
+				notes: notes
+			};
+
+			let catalog = fw_read_catalog(store_dir);
+			push(catalog, entry);
+			if (!fw_write_catalog(store_dir, catalog)) {
+				unlink(dest_path);
+				return { ok: false, error: 'Failed to persist firmware catalog.json.' };
+			}
+			return { ok: true, image: entry };
+		}
+	},
+
+	fw_set_recommended: {
+		args: { id: 'string' },
+		call: function(req) {
+			let id = trim(req.args.id || '');
+			if (!valid_fw_id(id)) return { ok: false, error: 'Invalid firmware ID.' };
+			let store_dir = get_fw_store_dir();
+			let catalog = fw_read_catalog(store_dir);
+			let target = null;
+			for (let img in catalog) {
+				if (img && img.id == id) { target = img; break; }
+			}
+			if (!target) return { ok: false, error: 'Firmware image not found.' };
+			for (let img in catalog) {
+				if (img && img.platform == target.platform) {
+					img.recommended = (img.id == id);
+				}
+			}
+			if (!fw_write_catalog(store_dir, catalog)) {
+				return { ok: false, error: 'Failed to update catalog.json.' };
+			}
+			return { ok: true, id: id, platform: target.platform };
+		}
+	},
+
+	fw_delete_image: {
+		args: { id: 'string' },
+		call: function(req) {
+			let id = trim(req.args.id || '');
+			if (!valid_fw_id(id)) return { ok: false, error: 'Invalid firmware ID.' };
+			if (is_fw_job_running()) {
+				return { ok: false, error: 'Cannot delete firmware images while an OTA update job is running.' };
+			}
+			let store_dir = get_fw_store_dir();
+			let catalog = fw_read_catalog(store_dir);
+			let next = [];
+			let found = false;
+			for (let img in catalog) {
+				if (img && img.id == id) { found = true; continue; }
+				push(next, img);
+			}
+			if (!found) return { ok: false, error: 'Firmware image not found.' };
+			unlink(`${store_dir}/${id}.img`);
+			if (!fw_write_catalog(store_dir, next)) {
+				return { ok: false, error: 'Failed to update catalog.json.' };
+			}
+			return { ok: true, id: id };
+		}
+	},
+
+	fw_fleet_status: {
+		call: function() {
+			let store_dir = get_fw_store_dir();
+			let catalog = fw_read_catalog(store_dir);
+			let rec_by_plat = {};
+			for (let img in catalog) {
+				if (img && img.recommended && img.platform) {
+					rec_by_plat[img.platform] = img;
+				}
+			}
+
+			let u = cursor();
+			let nvr_all = u.get_all('cctv_nvr') || {};
+			u.unload();
+
+			// Collect primary camera sections first so _sub companions sharing the same IP are deduplicated
+			let primary_secs = [];
+			let sub_secs = [];
+			for (let sname, sec in nvr_all) {
+				if (!sec || sec['.type'] != 'camera') continue;
+				if (match(lc(sname), /[_-]sub$/)) push(sub_secs, sname);
+				else push(primary_secs, sname);
+			}
+			sort(primary_secs);
+			sort(sub_secs);
+
+			let ordered = [];
+			for (let s in primary_secs) push(ordered, s);
+			for (let s in sub_secs) push(ordered, s);
+
+			let seen_ips = {};
+			let cameras = [];
+			for (let sname in ordered) {
+				let cam = load_managed_cam(sname);
+				if (!cam) continue;
+				if (seen_ips[cam.ip]) continue;
+
+				let entry = null;
+				if (cam.cam_type == 'thingino') {
+					seen_ips[cam.ip] = true;
+					entry = fw_probe_thingino_cam(cam);
+				} else if (cam.cam_type == 'cctv_sd') {
+					seen_ips[cam.ip] = true;
+					entry = fw_probe_swann_cam(cam);
+				} else {
+					// Untyped UCI camera: probe Swann /api/adopt/info first, then Thingino /x/json-ota.cgi
+					let sw_try = cctv_sd_http('GET', cam.ip, '/api/adopt/info', '', cam.user, cam.pass, 1500);
+					if (sw_try.status == 200 && sw_try.json && (sw_try.json.model || sw_try.json.firmware)) {
+						seen_ips[cam.ip] = true;
+						entry = fw_probe_swann_cam(cam);
+					} else {
+						let th_try = thingino_http('GET', cam.ip, '/x/json-ota.cgi', '', '', cam.api_key, cam.user, cam.pass, 1500, cam.port);
+						if (th_try.status == 200 && th_try.json && (th_try.json.platform == 'thingino-t23' || th_try.json.model)) {
+							seen_ips[cam.ip] = true;
+							entry = fw_probe_thingino_cam(cam);
+						}
+					}
+				}
+
+				if (entry) {
+					let rec = rec_by_plat[entry.platform];
+					entry.recommended_fw_id = rec ? rec.id : '';
+					entry.recommended_version = rec ? rec.version : '';
+					entry.recommended_sha256 = rec ? rec.sha256 : '';
+					entry.update_available = !!(rec && (!entry.current_sha256 || lc(entry.current_sha256) != lc(rec.sha256)));
+					entry.legacy_too_large = !!(rec && entry.ota_mode == 'legacy_mtd3' && !rec.legacy_ok);
+					push(cameras, entry);
+				}
+			}
+
+			let rec_summary = {};
+			for (let plat, img in rec_by_plat) {
+				rec_summary[plat] = {
+					id: img.id,
+					version: img.version,
+					sha256: img.sha256,
+					mode: img.mode,
+					legacy_ok: !!img.legacy_ok
+				};
+			}
+
+			return {
+				ok: true,
+				cameras: cameras,
+				recommended: rec_summary,
+				job_running: is_fw_job_running(),
+				active_job: read_fw_job_state()
+			};
+		}
+	},
+
+	fw_start_update: {
+		args: { cameras: [], stop_on_error: true, dry_run: true },
+		call: function(req) {
+			if (is_fw_job_running()) {
+				return { ok: false, error: 'A firmware update job is already running.' };
+			}
+			let targets = req.args.cameras;
+			if (type(targets) != 'array' || length(targets) == 0) {
+				return { ok: false, error: 'No target cameras specified.' };
+			}
+			if (length(targets) > 32) {
+				return { ok: false, error: 'Maximum 32 cameras per batch job.' };
+			}
+
+			let store_dir = get_fw_store_dir();
+			let catalog = fw_read_catalog(store_dir);
+			let fw_by_id = {};
+			for (let img in catalog) {
+				if (img && valid_fw_id(img.id)) fw_by_id[img.id] = img;
+			}
+
+			let validated = [];
+			let seen_sec = {};
+			for (let it in targets) {
+				if (type(it) != 'object') return { ok: false, error: 'Invalid camera update entry.' };
+				let section = trim(it.section || '');
+				let fw_id = trim(it.fw_id || '');
+				if (!section || seen_sec[section]) {
+					return { ok: false, error: `Invalid or duplicate camera section "${section}".` };
+				}
+				seen_sec[section] = true;
+
+				let cam = load_managed_cam(section);
+				if (!cam) return { ok: false, error: `Camera section "${section}" not found or has invalid LAN IP.` };
+				if (!valid_fw_id(fw_id) || !fw_by_id[fw_id]) {
+					return { ok: false, error: `Firmware "${fw_id}" not found in library.` };
+				}
+				let img = fw_by_id[fw_id];
+				let img_path = `${store_dir}/${fw_id}.img`;
+				let st = stat(img_path);
+				if (!st || st.type != 'file') {
+					return { ok: false, error: `Firmware binary missing on disk for "${fw_id}".` };
+				}
+
+				let cam_platform = '';
+				if (cam.cam_type == 'thingino') cam_platform = 'thingino-t23';
+				else if (cam.cam_type == 'cctv_sd') cam_platform = 'swann-se3kpt';
+				else {
+					let sw_try = cctv_sd_http('GET', cam.ip, '/api/adopt/info', '', cam.user, cam.pass, 1500);
+					if (sw_try.status == 200 && sw_try.json) cam_platform = 'swann-se3kpt';
+					else {
+						let th_try = thingino_http('GET', cam.ip, '/x/json-ota.cgi', '', '', cam.api_key, cam.user, cam.pass, 1500, cam.port);
+						if (th_try.status == 200 && th_try.json) cam_platform = 'thingino-t23';
+					}
+				}
+				if (!cam_platform) {
+					return { ok: false, error: `Cannot determine camera platform for "${cam.name}".` };
+				}
+				if (cam_platform != img.platform) {
+					return {
+						ok: false,
+						error: `Cross-platform brick guard: camera "${cam.name}" is ${cam_platform}, but firmware "${img.version}" (${img.id}) is for ${img.platform}.`
+					};
+				}
+				push(validated, {
+					section: cam.section,
+					fw_id: img.id,
+					platform: cam_platform
+				});
+			}
+
+			let w_st = stat(FW_WORKER_BIN);
+			if (!w_st || w_st.type != 'file') {
+				return { ok: false, error: `OTA worker binary missing at ${FW_WORKER_BIN}.` };
+			}
+
+			let job_id = sprintf('ota_%d_%s', time(), substr(hexenc(rand_bytes(4)), 0, 8));
+			let spec = {
+				job_id: job_id,
+				store_dir: store_dir,
+				stop_on_error: (req.args.stop_on_error !== false),
+				dry_run: !!req.args.dry_run,
+				created_at: time(),
+				cameras: validated
+			};
+			let req_tmp = FW_JOB_REQ + '.tmp';
+			if (!writefile(req_tmp, sprintf('%.2J\n', spec))) {
+				return { ok: false, error: 'Failed to write job request file.' };
+			}
+			chmod(req_tmp, 0600);
+			if (!rename(req_tmp, FW_JOB_REQ)) {
+				unlink(req_tmp);
+				return { ok: false, error: 'Failed to stage job request file.' };
+			}
+
+			system(['sh', '-c', `(${FW_WORKER_BIN} ${FW_JOB_REQ} </dev/null >/dev/null 2>&1 &)`]);
+			return {
+				ok: true,
+				job_id: job_id,
+				dry_run: !!req.args.dry_run,
+				count: length(validated)
+			};
+		}
+	},
+
+	fw_job_status: {
+		call: function() {
+			return {
+				ok: true,
+				running: is_fw_job_running(),
+				job: read_fw_job_state(),
+				log: read_fw_job_log_tail()
+			};
+		}
+	},
+
+	fw_rollback_camera: {
+		args: { section: 'string' },
+		call: function(req) {
+			if (is_fw_job_running()) {
+				return { ok: false, error: 'Cannot trigger rollback while an OTA update job is running.' };
+			}
+			let cam = load_managed_cam(trim(req.args.section || ''));
+			if (!cam) return { ok: false, error: 'Managed camera section not found.' };
+			if (cam.cam_type == 'thingino') {
+				return { ok: false, error: 'A/B rollback is only supported on dual-slot Swann SE3KPT cameras.' };
+			}
+			let st = cctv_sd_http('GET', cam.ip, '/api/ota/status', '', cam.user, cam.pass, 3000);
+			if (st.status != 200 || !st.json) {
+				return { ok: false, error: `Camera ${cam.ip} unreachable or auth error (HTTP ${st.status}).` };
+			}
+			if (!st.json.ab_mode) {
+				return { ok: false, error: `Camera "${cam.name}" is not running in A/B dual-slot mode (rollback unavailable).` };
+			}
+			let rb = cctv_sd_http('POST', cam.ip, '/api/ota/rollback', '', cam.user, cam.pass, 4000);
+			if (rb.status != 200) {
+				let msg = (rb.json && (rb.json.error || rb.json.msg)) ? (rb.json.error || rb.json.msg) : `HTTP ${rb.status}`;
+				return { ok: false, error: `Rollback rejected by camera: ${msg}` };
+			}
+			cctv_sd_http('POST', cam.ip, '/api/reboot', '', cam.user, cam.pass, 3000);
+			return {
+				ok: true,
+				section: cam.section,
+				name: cam.name,
+				message: `Rollback triggered on "${cam.name}". Camera is rebooting into the previous A/B slot.`
+			};
+		}
+	},
+
+	add_thingino_camera: {
+		args: {
+			name: 'string',
+			ip: 'string',
+			user: 'string',
+			pass: 'string',
+			api_key: 'string',
+			ota_only: true
+		},
+		call: function(req) {
+			let name = trim(req.args.name || '');
+			let ip = trim(req.args.ip || '');
+			let user = trim(req.args.user || 'root');
+			let pass = req.args.pass || '';
+			let api_key = trim(req.args.api_key || '');
+			let ota_only = (req.args.ota_only !== false);
+
+			if (!match(name, /^[A-Za-z0-9_-]{1,24}$/) || name == 'main' || name == 'remote') {
+				return { ok: false, error: 'Camera name must be 1-24 alphanumeric, underscore, or dash characters (and not "main" or "remote").' };
+			}
+			if (!valid_private_cam_ip(ip)) {
+				return { ok: false, error: 'IP address must be a private LAN IPv4 address (10.x, 172.16-31.x, or 192.168.x).' };
+			}
+
+			let probe = thingino_http('GET', ip, '/x/json-ota.cgi', '', '', api_key, user, pass, 4000, 80);
+			if (probe.status == 401 || probe.status == 403) {
+				return { ok: false, error: `Authentication failed on ${ip} (HTTP ${probe.status}). Verify X-API-Key or username/password.` };
+			}
+			if (probe.status != 200 || !probe.json || probe.json.ok === false) {
+				return { ok: false, error: `Could not reach Thingino OTA API (/x/json-ota.cgi) on ${ip} (HTTP ${probe.status}).` };
+			}
+			let info = probe.json;
+			let model = fw_sanitize_str(info.model || THINGINO_DEFAULT_MODEL, 96);
+
+			run_cmd(`uci set cctv_nvr.${name}=camera`);
+			run_cmd(`uci set cctv_nvr.${name}.name=${sh_quote(name)}`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_type='thingino'`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_ip=${sh_quote(ip)}`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_user=${sh_quote(user || 'root')}`);
+			if (length(pass) > 0) run_cmd(`uci set cctv_nvr.${name}.cam_pass=${sh_quote(pass)}`);
+			else run_cmd(`uci -q delete cctv_nvr.${name}.cam_pass`);
+			if (length(api_key) > 0) run_cmd(`uci set cctv_nvr.${name}.cam_api_key=${sh_quote(api_key)}`);
+			else run_cmd(`uci -q delete cctv_nvr.${name}.cam_api_key`);
+			run_cmd(`uci set cctv_nvr.${name}.cam_model=${sh_quote(model)}`);
+			run_cmd(`uci set cctv_nvr.${name}.enabled=${ota_only ? "'0'" : "'1'"}`);
+			run_cmd(`uci set cctv_nvr.${name}.record='0'`);
+			if (!ota_only) {
+				let rtsp_src = `rtsp://${ip}:554/ch0`;
+				run_cmd(`uci set cctv_nvr.${name}.source=${sh_quote(rtsp_src)}`);
+				run_cmd(`uci set cctv_nvr.${name}.transport='tcp'`);
+			}
+			run_cmd('uci commit cctv_nvr');
+			run_cmd('chmod 0600 /etc/config/cctv_nvr');
+			if (!ota_only) {
+				run_cmd('/etc/init.d/mediamtx restart');
+			}
+
+			return {
+				ok: true,
+				section: name,
+				name: name,
+				ip: ip,
+				platform: 'thingino-t23',
+				model: model,
+				model_name: fw_sanitize_str(info.model_name || model, 120),
+				firmware: fw_sanitize_str(info.fw_version || info.firmware || '', 120),
+				ota_only: ota_only
+			};
 		}
 	}
 };

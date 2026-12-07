@@ -39,6 +39,22 @@ function localDateStrFromMs(ms) {
 	return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
 }
 
+function injectLiveA11yCss() {
+	if (document.getElementById('nvr-live-a11y-css')) return;
+	var st = document.createElement('style');
+	st.id = 'nvr-live-a11y-css';
+	st.textContent =
+		'.nvr-cam-tile:focus-visible, .nvr-clip-item:focus-visible, .nvr-icon-btn:focus-visible, .nvr-ptz-overlay button:focus-visible { outline: 2px solid #0a84ff; outline-offset: 2px; }\n' +
+		'@media (prefers-reduced-motion: reduce) {\n' +
+		'  .nvr-scrypted *, .nvr-scrypted *::before, .nvr-scrypted *::after {\n' +
+		'    animation-duration: 0.001ms !important;\n' +
+		'    animation-iteration-count: 1 !important;\n' +
+		'    transition-duration: 0.001ms !important;\n' +
+		'  }\n' +
+		'}\n';
+	document.head.appendChild(st);
+}
+
 /**
  * Native MediaMTX WHEP WebRTC player (<video> directly — zero iframe overhead!)
  * Automatically reconnects if camera reboots or momentarily drops.
@@ -48,6 +64,8 @@ function WhepSession(videoEl, whepUrl, onState) {
 	this.url = whepUrl;
 	this.onState = onState || function() {};
 	this.pc = null;
+	this.abortCtrl = null;
+	this.fetchTimer = null;
 	this.closed = false;
 	this.retryTimer = null;
 	this.start();
@@ -62,11 +80,14 @@ WhepSession.prototype.start = function() {
 	try {
 		var pc = new RTCPeerConnection({ iceServers: [] });
 		self.pc = pc;
+		var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+		self.abortCtrl = ctrl;
+
 		pc.addTransceiver('video', { direction: 'recvonly' });
 		pc.addTransceiver('audio', { direction: 'recvonly' });
 
 		pc.ontrack = function(ev) {
-			if (self.closed) return;
+			if (self.closed || self.pc !== pc) return;
 			if (ev.streams && ev.streams[0]) {
 				self.video.srcObject = ev.streams[0];
 			} else {
@@ -79,8 +100,8 @@ WhepSession.prototype.start = function() {
 		};
 
 		pc.oniceconnectionstatechange = function() {
-			if (self.closed || !self.pc) return;
-			var st = self.pc.iceConnectionState;
+			if (self.closed || self.pc !== pc) return;
+			var st = pc.iceConnectionState;
 			if (st === 'connected' || st === 'completed') {
 				self.onState('live', 'LIVE');
 			} else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
@@ -89,6 +110,7 @@ WhepSession.prototype.start = function() {
 		};
 
 		pc.createOffer().then(function(offer) {
+			if (self.closed || self.pc !== pc) return;
 			return pc.setLocalDescription(offer).then(function() {
 				return new Promise(function(resolve) {
 					if (pc.iceGatheringState === 'complete') return resolve();
@@ -100,23 +122,43 @@ WhepSession.prototype.start = function() {
 				});
 			});
 		}).then(function() {
-			if (self.closed) return;
-			return fetch(self.url, {
+			if (self.closed || self.pc !== pc || !pc.localDescription) return;
+			if (self.fetchTimer) { clearTimeout(self.fetchTimer); self.fetchTimer = null; }
+			if (ctrl) {
+				self.fetchTimer = setTimeout(function() {
+					if (self.abortCtrl === ctrl) {
+						try { ctrl.abort(); } catch (e) {}
+					}
+				}, 8000);
+			}
+			var opts = {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/sdp' },
 				body: pc.localDescription.sdp
-			});
+			};
+			if (ctrl) opts.signal = ctrl.signal;
+			return fetch(self.url, opts);
 		}).then(function(resp) {
-			if (self.closed) return;
+			if (self.fetchTimer && self.abortCtrl === ctrl) {
+				clearTimeout(self.fetchTimer);
+				self.fetchTimer = null;
+			}
+			if (self.closed || self.pc !== pc) return;
 			if (!resp || !resp.ok) {
 				throw new Error('HTTP ' + (resp ? resp.status : 'err'));
 			}
 			return resp.text();
 		}).then(function(answerSdp) {
-			if (self.closed || !answerSdp) return;
+			if (self.closed || self.pc !== pc || !answerSdp) return;
 			return pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 		}).catch(function(err) {
-			if (!self.closed) self.scheduleRetry('Offline (' + err.message + ')');
+			if (self.fetchTimer && self.abortCtrl === ctrl) {
+				clearTimeout(self.fetchTimer);
+				self.fetchTimer = null;
+			}
+			if (self.closed || self.pc !== pc) return;
+			var msg = (err && err.name === 'AbortError') ? 'Timeout' : ((err && err.message) || 'err');
+			self.scheduleRetry('Offline (' + msg + ')');
 		});
 	} catch (e) {
 		self.scheduleRetry('WebRTC unavailable');
@@ -125,13 +167,30 @@ WhepSession.prototype.start = function() {
 
 WhepSession.prototype.scheduleRetry = function(msg) {
 	var self = this;
+	if (self.closed) return;
 	self.onState('offline', msg);
 	self.cleanupPc();
 	if (self.retryTimer) clearTimeout(self.retryTimer);
-	self.retryTimer = setTimeout(function() { self.start(); }, 5000);
+	self.retryTimer = setTimeout(function() {
+		self.retryTimer = null;
+		if (self.closed) return;
+		if (self.video && !document.body.contains(self.video)) {
+			self.stop();
+			return;
+		}
+		self.start();
+	}, 5000);
 };
 
 WhepSession.prototype.cleanupPc = function() {
+	if (this.fetchTimer) {
+		clearTimeout(this.fetchTimer);
+		this.fetchTimer = null;
+	}
+	if (this.abortCtrl) {
+		try { this.abortCtrl.abort(); } catch (e) {}
+		this.abortCtrl = null;
+	}
 	if (this.pc) {
 		try { this.pc.close(); } catch (e) {}
 		this.pc = null;
@@ -179,34 +238,66 @@ function makeDownsampler8k(srcRate) {
 	};
 }
 
-function buildPtzPadEl(section, compact) {
-	var el = E('div', { 'class': 'nvr-ptz-overlay' + (compact ? ' compact' : ''), 'style': 'display:none' });
+function buildPtzPadEl(section, compact, blurCleanups) {
+	var el = E('div', { 'class': 'nvr-ptz-overlay' + (compact ? ' compact' : ''), 'style': 'display:none', 'role': 'group', 'aria-label': _('PTZ controls') });
 	el.addEventListener('click', function(ev) { ev.stopPropagation(); });
 	el.addEventListener('pointerdown', function(ev) { ev.stopPropagation(); });
+	var activeHold = false;
+	function sendPtz(act) {
+		Promise.resolve(callSdPtz(section, act, 0.6)).catch(function() {});
+	}
+	function stopHold(ev) {
+		if (ev && ev.stopPropagation) ev.stopPropagation();
+		if (!activeHold) return;
+		activeHold = false;
+		sendPtz('stop');
+	}
+	if (blurCleanups) {
+		window.addEventListener('blur', stopHold);
+		blurCleanups.push(function() { window.removeEventListener('blur', stopHold); });
+	}
 	function mkBtn(lbl, act, isHold, title) {
-		var b = E('button', { 'type': 'button', 'title': title || act }, lbl);
+		var labelText = title || act;
+		var b = E('button', { 'type': 'button', 'title': labelText, 'aria-label': labelText }, lbl);
 		if (isHold) {
 			b.addEventListener('pointerdown', function(ev) {
 				ev.preventDefault();
 				ev.stopPropagation();
+				activeHold = true;
 				if (b.setPointerCapture) try { b.setPointerCapture(ev.pointerId); } catch (e) {}
-				callSdPtz(section, act, 0.6);
+				sendPtz(act);
 			});
-			var stopFn = function(ev) { ev.stopPropagation(); callSdPtz(section, 'stop', 0.6); };
-			b.addEventListener('pointerup', stopFn);
-			b.addEventListener('pointercancel', stopFn);
+			b.addEventListener('pointerup', stopHold);
+			b.addEventListener('pointercancel', stopHold);
+			b.addEventListener('lostpointercapture', stopHold);
+			b.addEventListener('keydown', function(ev) {
+				if ((ev.key === 'Enter' || ev.key === ' ') && !ev.repeat) {
+					ev.preventDefault();
+					ev.stopPropagation();
+					activeHold = true;
+					sendPtz(act);
+				}
+			});
+			b.addEventListener('keyup', function(ev) {
+				if (ev.key === 'Enter' || ev.key === ' ') {
+					ev.preventDefault();
+					stopHold(ev);
+				}
+			});
+			b.addEventListener('blur', stopHold);
 		} else {
 			b.addEventListener('click', function(ev) {
 				ev.stopPropagation();
-				callSdPtz(section, act, 0.6);
+				activeHold = false;
+				sendPtz(act);
 			});
 		}
 		return b;
 	}
 	dom.content(el, [
-		E('span'), mkBtn('▲', 'up', true, 'Tilt Up'), E('span'),
-		mkBtn('◀', 'left', true, 'Pan Left'), mkBtn('⌂', 'home', false, 'Home Position'), mkBtn('▶', 'right', true, 'Pan Right'),
-		E('span'), mkBtn('▼', 'down', true, 'Tilt Down'), mkBtn('■', 'stop', false, 'Stop PTZ')
+		E('span'), mkBtn('▲', 'up', true, _('Tilt Up')), E('span'),
+		mkBtn('◀', 'left', true, _('Pan Left')), mkBtn('⌂', 'home', false, _('Home Position')), mkBtn('▶', 'right', true, _('Pan Right')),
+		E('span'), mkBtn('▼', 'down', true, _('Tilt Down')), mkBtn('■', 'stop', false, _('Stop PTZ'))
 	]);
 	return el;
 }
@@ -330,17 +421,34 @@ CameraAudioBackchannel.prototype.toggleTalk = function() {
 			var AC = window.AudioContext || window.webkitAudioContext;
 			var ctx = new AC();
 			self.audioCtx = ctx;
+			if (ctx.state === 'suspended' && ctx.resume) {
+				ctx.resume().catch(function() {});
+			}
 			var src = ctx.createMediaStreamSource(self.micStream);
 			var sp = ctx.createScriptProcessor(2048, 1, 1);
 			var down = makeDownsampler8k(ctx.sampleRate);
-			var q = [];
+			var RING_SZ = 4096;
+			var ring = new Float32Array(RING_SZ);
+			var rHead = 0, rTail = 0, rCount = 0;
 			sp.onaudioprocess = function(ev) {
 				if (self.mode !== 'talking' || ws !== self.ws || ws.readyState !== 1) return;
 				var samples = down(ev.inputBuffer.getChannelData(0));
-				for (var i = 0; i < samples.length; i++) q.push(samples[i]);
-				while (q.length >= 160) {
+				for (var i = 0; i < samples.length; i++) {
+					ring[rTail] = samples[i];
+					rTail = (rTail + 1) & (RING_SZ - 1);
+					if (rCount < RING_SZ) {
+						rCount++;
+					} else {
+						rHead = (rHead + 1) & (RING_SZ - 1);
+					}
+				}
+				while (rCount >= 160) {
 					var out = new Uint8Array(160);
-					for (var j = 0; j < 160; j++) out[j] = encUlaw(q.shift());
+					for (var j = 0; j < 160; j++) {
+						out[j] = encUlaw(ring[rHead]);
+						rHead = (rHead + 1) & (RING_SZ - 1);
+					}
+					rCount -= 160;
 					if (ws.bufferedAmount < 8000) ws.send(out.buffer);
 				}
 			};
@@ -421,13 +529,25 @@ function grabCanvasSnapshot(videoEl, camName) {
 return view.extend({
 	activeSessions: [],
 	activeAudio: [],
+	_blurCleanups: [],
+	_tlResizeObs: null,
 	_onResize: null,
 	_onKeyDown: null,
+	_onBeforeUnload: null,
 	_clockTimer: null,
+	_rootEl: null,
 
 	load: function() {
 		apple.injectCss();
+		injectLiveA11yCss();
 		return Promise.all([callStatus(), callGetTimeline('', '')]);
+	},
+
+	_detachBeforeUnload: function() {
+		if (this._onBeforeUnload) {
+			window.removeEventListener('beforeunload', this._onBeforeUnload);
+			this._onBeforeUnload = null;
+		}
 	},
 
 	stopAllStreams: function() {
@@ -435,6 +555,9 @@ return view.extend({
 		this.activeSessions = [];
 		this.activeAudio.forEach(function(a) { try { a.stop(true); } catch (e) {} });
 		this.activeAudio = [];
+		this._blurCleanups.forEach(function(fn) { try { fn(); } catch (e) {} });
+		this._blurCleanups = [];
+		if (this._tlResizeObs) { try { this._tlResizeObs.disconnect(); } catch (e) {} this._tlResizeObs = null; }
 		if (this._onResize) { window.removeEventListener('resize', this._onResize); this._onResize = null; }
 		if (this._onKeyDown) { window.removeEventListener('keydown', this._onKeyDown); this._onKeyDown = null; }
 		if (this._clockTimer) { clearInterval(this._clockTimer); this._clockTimer = null; }
@@ -442,7 +565,10 @@ return view.extend({
 
 	render: function(data) {
 		apple.injectCss();
+		injectLiveA11yCss();
 		var self = this;
+		self.stopAllStreams();
+		self._detachBeforeUnload();
 		var st = data[0] || {};
 		var tlInit = data[1] || {};
 		var host = window.location.hostname;
@@ -497,19 +623,21 @@ return view.extend({
 		};
 
 		var contentHost = E('div', {});
+		var wallEl = null;
 		var modeWallBtn, modeTlBtn, colsSeg;
 
-		// Mixed-Content Smart Banner if opened via HTTPS
-		var httpsBanner = '';
-		if (false && isHttps) {
-			var httpHref = 'http://' + window.location.host + window.location.pathname + window.location.search;
-			httpsBanner = E('div', { 'class': 'nvr-banner-orange', 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px' }, [
-				E('div', { 'style': 'font-size:13px' }, [
-					E('strong', {}, _('HTTPS Mixed-Content Notice: ')),
-					_('Browsers block HTTP WebRTC (:8889) & Playback (:9996) inside an HTTPS page. Switch to HTTP on your local Home LAN for instant live video & 24h scrubbing.')
-				]),
-				E('a', { 'class': 'nvr-btn nvr-btn-primary nvr-btn-sm', 'href': httpHref }, _('Switch to HTTP Live View ↗'))
-			]);
+		function removeSession(s) {
+			if (!s) return;
+			var idx = self.activeSessions.indexOf(s);
+			if (idx >= 0) self.activeSessions.splice(idx, 1);
+		}
+
+		function requestFsSafe(el, fallbackVideo) {
+			if (el && el.requestFullscreen) {
+				Promise.resolve(el.requestFullscreen()).catch(function() {});
+			} else if (fallbackVideo && fallbackVideo.webkitEnterFullscreen) {
+				try { fallbackVideo.webkitEnterFullscreen(); } catch (e) {}
+			}
 		}
 
 		function findCamObj(name) {
@@ -522,6 +650,7 @@ return view.extend({
 		// ============================================================
 		function renderLiveWall() {
 			self.stopAllStreams();
+			wallEl = null;
 			if (colsSeg) colsSeg.style.display = 'inline-flex';
 
 			if (wallCams.length === 0) {
@@ -538,16 +667,28 @@ return view.extend({
 			var tiles = wallCams.map(function(cam) {
 				var useSub = !!subMap[cam.name];
 				var activeStream = useSub ? subMap[cam.name] : cam.name;
-				var videoEl = E('video', { 'autoplay': 'autoplay', 'muted': 'muted', 'playsinline': 'playsinline' });
-				var dotEl = E('span', { 'class': 'nvr-live-dot warn' });
+				var videoEl = E('video', { 'autoplay': 'autoplay', 'muted': 'muted', 'playsinline': 'playsinline', 'width': '1280', 'height': '720' });
+				var dotEl = E('span', { 'class': 'nvr-live-dot warn', 'aria-hidden': 'true' });
 				var stTxt = E('span', {}, 'Connecting');
-				var qualBtn = subMap[cam.name] ? E('button', { 'type': 'button', 'class': 'nvr-icon-btn' }, useSub ? 'SD' : 'HD') : null;
-				var muteBtn = E('button', { 'type': 'button', 'class': 'nvr-icon-btn' }, '🔇');
+				var qualBtn = subMap[cam.name] ? E('button', {
+					'type': 'button',
+					'class': 'nvr-icon-btn',
+					'aria-label': _('Switch stream quality for ') + cam.name
+				}, useSub ? 'SD' : 'HD') : null;
+				var muteBtn = E('button', {
+					'type': 'button',
+					'class': 'nvr-icon-btn',
+					'title': _('Toggle Audio'),
+					'aria-label': _('Unmute ') + cam.name
+				}, '🔇');
 				var tileEl;
 				var session = null;
 
 				function startTileStream(streamName) {
-					if (session) { session.stop(); }
+					if (session) {
+						session.stop();
+						removeSession(session);
+					}
 					var whepUrl = webrtcBase + '/' + encodeURIComponent(streamName) + '/whep';
 					session = new WhepSession(videoEl, whepUrl, function(stCode, msg) {
 						dotEl.className = 'nvr-live-dot ' + (stCode === 'live' ? 'ok' : (stCode === 'connecting' ? 'warn' : ''));
@@ -569,6 +710,7 @@ return view.extend({
 					ev.stopPropagation();
 					videoEl.muted = !videoEl.muted;
 					muteBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+					muteBtn.setAttribute('aria-label', (videoEl.muted ? _('Unmute ') : _('Mute ')) + cam.name);
 				});
 
 				var tlBtn = E('button', {
@@ -582,19 +724,22 @@ return view.extend({
 
 				var snapBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
+					'title': _('Take Snapshot'),
+					'aria-label': _('Take snapshot of ') + cam.name,
 					'click': function(ev) { ev.stopPropagation(); grabCanvasSnapshot(videoEl, cam.name); }
 				}, '📷');
 
 				var fsBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
+					'title': _('Fullscreen'),
+					'aria-label': _('Fullscreen ') + cam.name,
 					'click': function(ev) {
 						ev.stopPropagation();
-						if (tileEl.requestFullscreen) tileEl.requestFullscreen();
-						else if (videoEl.webkitEnterFullscreen) videoEl.webkitEnterFullscreen();
+						requestFsSafe(tileEl, videoEl);
 					}
 				}, '⛶');
 
-				var tileToast = E('div', { 'class': 'nvr-tile-toast' });
+				var tileToast = E('div', { 'class': 'nvr-tile-toast', 'role': 'status', 'aria-live': 'polite' });
 				tileToast.addEventListener('click', function(ev) { ev.stopPropagation(); });
 				var toastTimer = null;
 				function showTileMsg(msg, needHttps) {
@@ -619,14 +764,18 @@ return view.extend({
 				var alarmBtn = '';
 				if (cam.managed && cam.section) {
 					var ptzOpen = false;
-					ptzPadEl = buildPtzPadEl(cam.section, true);
+					ptzPadEl = buildPtzPadEl(cam.section, true, self._blurCleanups);
 					ptzBtn = E('button', {
-						'type': 'button', 'class': 'nvr-icon-btn', 'title': 'Toggle PTZ Control Pad',
+						'type': 'button', 'class': 'nvr-icon-btn',
+						'title': _('Toggle PTZ Control Pad'),
+						'aria-label': _('Toggle PTZ controls for ') + cam.name,
+						'aria-pressed': 'false',
 						'click': function(ev) {
 							ev.stopPropagation();
 							ptzOpen = !ptzOpen;
 							ptzPadEl.style.display = ptzOpen ? 'grid' : 'none';
 							ptzBtn.classList.toggle('is-active', ptzOpen);
+							ptzBtn.setAttribute('aria-pressed', ptzOpen ? 'true' : 'false');
 							tileEl.classList.toggle('touch-show', ptzOpen);
 						}
 					}, '🕹️ PTZ');
@@ -644,17 +793,26 @@ return view.extend({
 					self.activeAudio.push(audioCtrl);
 
 					micBtn = E('button', {
-						'type': 'button', 'class': 'nvr-icon-btn', 'title': '2-Way Talk Microphone',
+						'type': 'button', 'class': 'nvr-icon-btn',
+						'title': _('2-Way Talk Microphone'),
+						'aria-label': _('Toggle 2-way talk microphone for ') + cam.name,
 						'click': function(ev) { ev.stopPropagation(); audioCtrl.toggleTalk(); }
 					}, '🎤 Mic');
 
 					alarmBtn = E('button', {
-						'type': 'button', 'class': 'nvr-icon-btn', 'title': 'Play / Stop Loud Alarm Siren on Camera Speaker',
+						'type': 'button', 'class': 'nvr-icon-btn',
+						'title': _('Play / Stop Loud Alarm Siren on Camera Speaker'),
+						'aria-label': _('Toggle alarm siren for ') + cam.name,
 						'click': function(ev) { ev.stopPropagation(); audioCtrl.toggleAlarm(); }
 					}, '🚨 Alarm');
 				}
 
-				tileEl = E('div', { 'class': 'nvr-cam-tile' }, [
+				tileEl = E('div', {
+					'class': 'nvr-cam-tile',
+					'role': 'button',
+					'tabindex': '0',
+					'aria-label': _('Open timeline for ') + cam.name
+				}, [
 					videoEl,
 					tileToast,
 					ptzPadEl,
@@ -671,17 +829,26 @@ return view.extend({
 					])
 				]);
 
-				// Click anywhere on tile -> open Scrypted Focus + 24h Timeline Player!
+				// Click or press Enter/Space on tile -> open Scrypted Focus + 24h Timeline Player!
 				tileEl.addEventListener('click', function() {
 					state.selectedCam = cam.name;
 					switchMode('timeline');
+				});
+				tileEl.addEventListener('keydown', function(ev) {
+					if (ev.target !== tileEl) return;
+					if (ev.key === 'Enter' || ev.key === ' ') {
+						ev.preventDefault();
+						state.selectedCam = cam.name;
+						switchMode('timeline');
+					}
 				});
 
 				startTileStream(activeStream);
 				return tileEl;
 			});
 
-			dom.content(contentHost, E('div', { 'class': cls }, tiles));
+			wallEl = E('div', { 'class': cls }, tiles);
+			dom.content(contentHost, wallEl);
 		}
 
 		// ============================================================
@@ -689,6 +856,7 @@ return view.extend({
 		// ============================================================
 		function renderTimelineStudio() {
 			self.stopAllStreams();
+			wallEl = null;
 			if (colsSeg) colsSeg.style.display = 'none';
 			if (!state.selectedCam && wallCams.length > 0) state.selectedCam = wallCams[0].name;
 
@@ -716,28 +884,45 @@ return view.extend({
 				});
 				recSwitchSeg = E('div', { 'class': 'nvr-segmented' }, [hdRecBtn, sdRecBtn]);
 			}
-			var stageVideo = E('video', { 'autoplay': 'autoplay', 'muted': 'muted', 'playsinline': 'playsinline', 'controls': 'controls' });
-			var hudDot = E('span', { 'class': 'nvr-live-dot warn' });
+			var stageVideo = E('video', { 'autoplay': 'autoplay', 'muted': 'muted', 'playsinline': 'playsinline', 'controls': 'controls', 'width': '1280', 'height': '720' });
+			var hudDot = E('span', { 'class': 'nvr-live-dot warn', 'aria-hidden': 'true' });
 			var hudText = E('span', {}, 'LIVE');
 			var liveNowBtn = E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-danger is-live nvr-btn-sm' }, _('● LIVE'));
-			var dateInput = E('input', { 'type': 'date', 'class': 'nvr-input', 'value': state.selectedDate, 'style': 'padding:4px 10px;min-height:30px' });
-			var camSelect = E('select', { 'class': 'nvr-select', 'style': 'min-height:30px;padding:4px 10px' },
+			var dateInput = E('input', {
+				'type': 'date',
+				'class': 'nvr-input',
+				'aria-label': _('Select recording date'),
+				'value': state.selectedDate,
+				'style': 'padding:4px 10px;min-height:30px'
+			});
+			var camSelect = E('select', {
+				'class': 'nvr-select',
+				'aria-label': _('Select camera'),
+				'style': 'min-height:30px;padding:4px 10px'
+			},
 				wallCams.map(function(c) {
 					return E('option', { 'value': c.name, 'selected': c.name === state.selectedCam ? 'selected' : null }, c.name);
 				})
 			);
 			var datePillsWrap = E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' });
 			var clipListEl = E('div', { 'class': 'nvr-clip-list' }, E('div', { 'class': 'nvr-empty' }, _('Loading timeline...')));
-			var tlCanvas = E('canvas', { 'class': 'nvr-tl-canvas' });
+			var tlCanvas = E('canvas', {
+				'class': 'nvr-tl-canvas',
+				'role': 'img',
+				'aria-label': _('24-hour recording timeline; click or drag to scrub')
+			});
 			var tlTooltip = E('div', { 'class': 'nvr-tl-tooltip' }, '00:00:00');
 			var tlTrack = E('div', { 'class': 'nvr-tl-track-outer' }, [tlCanvas, tlTooltip]);
-			var ptzOverlayEl = E('div', { 'class': 'nvr-ptz-overlay', 'style': 'display:none' });
+			var ptzOverlayEl = (camObj.managed && camObj.section)
+				? buildPtzPadEl(camObj.section, false, self._blurCleanups)
+				: E('div', { 'class': 'nvr-ptz-overlay', 'style': 'display:none' });
 			var stageWrap;
 			var whep = null;
 			var activePlaybackStartSec = 0;
 			var activePlaybackDur = 600;
 			var zoomBtns = [];
 			var zoomSteps = [24, 6, 1, 0.25];
+			var tlSeq = 0;
 
 			function updateZoomActiveUI() {
 				zoomBtns.forEach(function(zb) {
@@ -750,7 +935,11 @@ return view.extend({
 				state.playheadSec = null;
 				liveNowBtn.classList.add('is-live');
 				liveNowBtn.textContent = _('● LIVE');
-				if (whep) { whep.stop(); whep = null; }
+				if (whep) {
+					whep.stop();
+					removeSession(whep);
+					whep = null;
+				}
 				stageVideo.removeAttribute('src');
 				stageVideo.load();
 				var whepUrl = webrtcBase + '/' + encodeURIComponent(state.selectedCam) + '/whep';
@@ -771,7 +960,11 @@ return view.extend({
 				activePlaybackDur = dur;
 				liveNowBtn.classList.remove('is-live');
 				liveNowBtn.textContent = _('● Go Live');
-				if (whep) { whep.stop(); whep = null; }
+				if (whep) {
+					whep.stop();
+					removeSession(whep);
+					whep = null;
+				}
 				stageVideo.srcObject = null;
 
 				var targetMs = localDayStartMs(state.selectedDate) + (sec * 1000);
@@ -814,36 +1007,20 @@ return view.extend({
 				}
 			});
 
-			// Floating PTZ Glass Overlay for cctv-sd managed cameras
-			if (camObj.managed && camObj.section) {
-				function ptzBtn(lbl, act, isHold) {
-					var b = E('button', { 'type': 'button' }, lbl);
-					if (isHold) {
-						b.addEventListener('pointerdown', function(ev) { ev.preventDefault(); callSdPtz(camObj.section, act, 0.6); });
-						b.addEventListener('pointerup', function() { callSdPtz(camObj.section, 'stop', 0.6); });
-						b.addEventListener('pointercancel', function() { callSdPtz(camObj.section, 'stop', 0.6); });
-					} else {
-						b.addEventListener('click', function() { callSdPtz(camObj.section, act, 0.6); });
-					}
-					return b;
-				}
-				dom.content(ptzOverlayEl, [
-					E('span'), ptzBtn('▲', 'up', true), E('span'),
-					ptzBtn('◀', 'left', true), ptzBtn('⌂', 'home', false), ptzBtn('▶', 'right', true),
-					E('span'), ptzBtn('▼', 'down', true), ptzBtn('■', 'stop', false)
-				]);
-			}
-
-			// Draw 24-hour interactive timeline canvas (Local Time + Blue SSD / Purple HDD + Red Playhead!)
+			// Draw 24-hour interactive timeline canvas (DPR-aware, Local Time + Blue SSD / Purple HDD + Red Playhead!)
 			function drawTimeline() {
+				var dpr = Math.min(window.devicePixelRatio || 1, 3);
 				var rect = tlTrack.getBoundingClientRect();
 				var w = Math.max(300, Math.floor(rect.width || 600));
 				var h = Math.max(66, Math.floor(rect.height || 74));
-				if (tlCanvas.width !== w || tlCanvas.height !== h) {
-					tlCanvas.width = w;
-					tlCanvas.height = h;
+				var cw = Math.round(w * dpr);
+				var ch = Math.round(h * dpr);
+				if (tlCanvas.width !== cw || tlCanvas.height !== ch) {
+					tlCanvas.width = cw;
+					tlCanvas.height = ch;
 				}
 				var ctx = tlCanvas.getContext('2d');
+				ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 				ctx.clearRect(0, 0, w, h);
 
 				var winDur = state.zoomHours * 3600;
@@ -919,6 +1096,11 @@ return view.extend({
 
 			// Scrubbing interactions (hover tooltip + click/drag seek + mouse wheel zoom!)
 			var dragging = false;
+			function cancelDrag() {
+				if (!dragging) return;
+				dragging = false;
+				tlTooltip.style.display = 'none';
+			}
 			tlTrack.addEventListener('pointermove', function(ev) {
 				var sec = secFromClientX(ev.clientX);
 				var rect = tlTrack.getBoundingClientRect();
@@ -933,15 +1115,18 @@ return view.extend({
 			tlTrack.addEventListener('pointerleave', function() { tlTooltip.style.display = 'none'; });
 			tlTrack.addEventListener('pointerdown', function(ev) {
 				dragging = true;
-				if (tlTrack.setPointerCapture) tlTrack.setPointerCapture(ev.pointerId);
+				if (tlTrack.setPointerCapture) try { tlTrack.setPointerCapture(ev.pointerId); } catch (e) {}
 				state.playheadSec = secFromClientX(ev.clientX);
 				drawTimeline();
 			});
 			tlTrack.addEventListener('pointerup', function(ev) {
 				if (!dragging) return;
 				dragging = false;
+				if (tlTrack.releasePointerCapture) try { tlTrack.releasePointerCapture(ev.pointerId); } catch (e) {}
 				playAtSeconds(secFromClientX(ev.clientX), 600);
 			});
+			tlTrack.addEventListener('pointercancel', cancelDrag);
+			tlTrack.addEventListener('lostpointercapture', cancelDrag);
 			tlTrack.addEventListener('wheel', function(ev) {
 				ev.preventDefault();
 				var curIdx = zoomSteps.indexOf(state.zoomHours);
@@ -958,10 +1143,12 @@ return view.extend({
 				drawTimeline();
 			}, { passive: false });
 
-			// Load timeline segments for selectedCam + selectedDate
+			// Load timeline segments for selectedCam + selectedDate (guarded by monotonic tlSeq + error handler)
 			function loadTimelineData() {
+				var seq = ++tlSeq;
 				dom.content(clipListEl, E('div', { 'class': 'nvr-empty' }, _('Loading recorded timeline...')));
 				callGetTimeline(recPath, '').then(function(r) {
+					if (seq !== tlSeq || !document.body.contains(clipListEl)) return;
 					var res = r || {};
 					var allFiles = res.files || [];
 
@@ -1062,8 +1249,11 @@ return view.extend({
 							var dlUrl = playbackBase + '/get?path=' +
 								encodeURIComponent(recPath) + '&start=' + encodeURIComponent(f.start_iso) + '&duration=600&format=mp4';
 
-							return E('div', {
+							var itemEl = E('div', {
 								'class': 'nvr-clip-item',
+								'role': 'button',
+								'tabindex': '0',
+								'aria-label': _('Play clip at ') + fmtHMS(f.startSec),
 								'click': function() { playAtSeconds(f.startSec, 600); }
 							}, [
 								E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:6px' }, [
@@ -1074,15 +1264,30 @@ return view.extend({
 								E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11.5px;color:var(--nvr-muted)' }, [
 									E('span', {}, f.size ? apple.fmtBytes(f.size) : _('Recorded span')),
 									E('a', {
-										'href': dlUrl, 'target': '_blank', 'download': '',
+										'href': dlUrl, 'target': '_blank', 'rel': 'noopener noreferrer', 'download': '',
 										'style': 'color:#0a84ff;font-weight:600;text-decoration:none',
 										'click': function(ev) { ev.stopPropagation(); }
 									}, _('Download MP4 ↓'))
 								])
 							]);
+							itemEl.addEventListener('keydown', function(ev) {
+								if (ev.target && ev.target.tagName === 'A') return;
+								if (ev.key === 'Enter' || ev.key === ' ') {
+									ev.preventDefault();
+									playAtSeconds(f.startSec, 600);
+								}
+							});
+							return itemEl;
 						});
 						dom.content(clipListEl, items);
 					}
+				}).catch(function(err) {
+					if (seq !== tlSeq || !document.body.contains(clipListEl)) return;
+					dom.content(clipListEl, E('div', { 'class': 'nvr-empty', 'style': 'padding:24px 10px' }, [
+						E('strong', { 'style': 'margin-bottom:6px;color:#ff453a' }, _('Timeline Unavailable')),
+						E('span', { 'style': 'font-size:12px;color:var(--nvr-muted)' },
+							String((err && err.message) || err || _('Failed to fetch timeline segments.')))
+					]));
 				});
 			}
 
@@ -1133,7 +1338,7 @@ return view.extend({
 			});
 			liveNowBtn.addEventListener('click', startStageLive);
 
-			var stageToast = E('div', { 'class': 'nvr-tile-toast' });
+			var stageToast = E('div', { 'class': 'nvr-tile-toast', 'role': 'status', 'aria-live': 'polite' });
 			var stageToastTimer = null;
 			function showStageMsg(msg, needHttps) {
 				if (stageToastTimer) { clearTimeout(stageToastTimer); stageToastTimer = null; }
@@ -1154,10 +1359,13 @@ return view.extend({
 			if (camObj.managed && camObj.section) {
 				ptzToggleBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
+					'aria-label': _('Toggle PTZ controls'),
+					'aria-pressed': 'false',
 					'click': function() {
 						state.showPtz = !state.showPtz;
 						ptzOverlayEl.style.display = state.showPtz ? 'grid' : 'none';
 						ptzToggleBtn.classList.toggle('is-active', state.showPtz);
+						ptzToggleBtn.setAttribute('aria-pressed', state.showPtz ? 'true' : 'false');
 					}
 				}, '🕹️ PTZ');
 
@@ -1175,20 +1383,24 @@ return view.extend({
 
 				stageMicBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
+					'aria-label': _('Toggle 2-way talk microphone'),
 					'click': function() { stageAudio.toggleTalk(); }
 				}, '🎤 Mic');
 
 				stageAlarmBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
+					'aria-label': _('Toggle alarm siren'),
 					'click': function() { stageAudio.toggleAlarm(); }
 				}, '🚨 Alarm');
 			}
 
 			var stageMuteBtn = E('button', {
 				'type': 'button', 'class': 'nvr-icon-btn',
+				'aria-label': _('Unmute stage audio'),
 				'click': function() {
 					stageVideo.muted = !stageVideo.muted;
 					stageMuteBtn.textContent = stageVideo.muted ? '🔇 Muted' : '🔊 Audio';
+					stageMuteBtn.setAttribute('aria-label', stageVideo.muted ? _('Unmute stage audio') : _('Mute stage audio'));
 				}
 			}, '🔇 Muted');
 
@@ -1204,14 +1416,12 @@ return view.extend({
 						ptzToggleBtn,
 						stageMicBtn,
 						stageAlarmBtn,
-						E('button', { 'type': 'button', 'class': 'nvr-icon-btn', 'click': function() { grabCanvasSnapshot(stageVideo, state.selectedCam); } }, '📷 Snapshot'),
-						E('a', { 'class': 'nvr-icon-btn', 'href': nativeUrl, 'target': '_blank' }, 'WebRTC ↗'),
+						E('button', { 'type': 'button', 'class': 'nvr-icon-btn', 'aria-label': _('Take snapshot'), 'click': function() { grabCanvasSnapshot(stageVideo, state.selectedCam); } }, '📷 Snapshot'),
+						E('a', { 'class': 'nvr-icon-btn', 'href': nativeUrl, 'target': '_blank', 'rel': 'noopener noreferrer' }, 'WebRTC ↗'),
 						E('button', {
 							'type': 'button', 'class': 'nvr-icon-btn',
-							'click': function() {
-								if (stageWrap.requestFullscreen) stageWrap.requestFullscreen();
-								else if (stageVideo.webkitEnterFullscreen) stageVideo.webkitEnterFullscreen();
-							}
+							'aria-label': _('Fullscreen stage video'),
+							'click': function() { requestFsSafe(stageWrap, stageVideo); }
 						}, '⛶ Fullscreen')
 					])
 				]),
@@ -1243,7 +1453,7 @@ return view.extend({
 									if (state.playheadSec === null) { alert('Click a blue/purple bar on the timeline first to export a 5-minute MP4 clip.'); return; }
 									var iso = new Date(localDayStartMs(state.selectedDate) + state.playheadSec * 1000).toISOString();
 									window.open(playbackBase + '/get?path=' +
-										encodeURIComponent(recPath) + '&start=' + encodeURIComponent(iso) + '&duration=300&format=mp4', '_blank');
+										encodeURIComponent(recPath) + '&start=' + encodeURIComponent(iso) + '&duration=300&format=mp4', '_blank', 'noopener,noreferrer');
 								} }, _('Export 5m MP4 ↓'))
 							]),
 							E('div', { 'style': 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [
@@ -1272,11 +1482,33 @@ return view.extend({
 				])
 			]));
 
-			// Listeners + Live Playhead Clock (cleaned up automatically by stopAllStreams!)
+			// Listeners + DPR ResizeObserver + Live Playhead Clock (cleaned up automatically by stopAllStreams!)
 			self._onResize = function() { drawTimeline(); };
+			if (typeof ResizeObserver === 'function') {
+				self._tlResizeObs = new ResizeObserver(function() { drawTimeline(); });
+				self._tlResizeObs.observe(tlTrack);
+			}
 			self._onKeyDown = function(ev) {
-				if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.target.tagName === 'TEXTAREA')) return;
+				if (self._rootEl && !document.body.contains(self._rootEl)) {
+					self.stopAllStreams();
+					self._detachBeforeUnload();
+					return;
+				}
+				if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+				var isInput = function(el) {
+					if (!el) return false;
+					if (el.isContentEditable) return true;
+					var tag = el.tagName;
+					return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+				};
+				if (isInput(ev.target) || isInput(document.activeElement)) return;
 				if (ev.code === 'Space') {
+					var isInteractive = function(el) {
+						if (!el) return false;
+						var tag = el.tagName;
+						return tag === 'BUTTON' || tag === 'A' || tag === 'VIDEO' || el.getAttribute('role') === 'button';
+					};
+					if (isInteractive(ev.target) || isInteractive(document.activeElement)) return;
 					ev.preventDefault();
 					if (stageVideo.paused) stageVideo.play().catch(function() {});
 					else stageVideo.pause();
@@ -1293,7 +1525,15 @@ return view.extend({
 			};
 			window.addEventListener('resize', self._onResize);
 			window.addEventListener('keydown', self._onKeyDown);
-			self._clockTimer = setInterval(function() { if (state.isLive) drawTimeline(); }, 10000);
+			self._clockTimer = setInterval(function() {
+				if (self._rootEl && !document.body.contains(self._rootEl)) {
+					self.stopAllStreams();
+					self._detachBeforeUnload();
+					return;
+				}
+				if (document.hidden) return;
+				if (state.isLive) drawTimeline();
+			}, 10000);
 
 			startStageLive();
 			loadTimelineData();
@@ -1318,10 +1558,18 @@ return view.extend({
 			var b = E('button', {
 				'type': 'button',
 				'class': 'nvr-seg-btn' + (g.id === 'auto' ? ' active' : ''),
+				'aria-pressed': g.id === 'auto' ? 'true' : 'false',
 				'click': function() {
 					state.cols = g.id;
-					colBtns.forEach(function(x) { x.classList.toggle('active', x === b); });
-					renderLiveWall();
+					colBtns.forEach(function(x) {
+						x.classList.toggle('active', x === b);
+						x.setAttribute('aria-pressed', x === b ? 'true' : 'false');
+					});
+					if (state.mode === 'wall' && wallEl && contentHost.contains(wallEl)) {
+						wallEl.className = 'nvr-wall' + (state.cols !== 'auto' ? (' cols-' + state.cols) : '');
+					} else if (state.mode === 'wall') {
+						renderLiveWall();
+					}
 				}
 			}, g.l);
 			colBtns.push(b);
@@ -1338,7 +1586,7 @@ return view.extend({
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, [
 					E('h2', { 'class': 'nvr-hero-title', 'style': 'font-size:20px !important' }, _('NVR Live & Timeline')),
 					E('span', { 'class': 'nvr-pill nvr-pill-green' }, [
-						E('span', { 'class': 'nvr-dot' }),
+						E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }),
 						onlineCount + ' / ' + wallCams.length + ' Live'
 					])
 				]),
@@ -1347,17 +1595,17 @@ return view.extend({
 					colsSeg,
 					E('button', {
 						'type': 'button', 'class': 'nvr-btn nvr-btn-sm',
-						'click': function() {
-							if (rootEl.requestFullscreen) rootEl.requestFullscreen();
-						}
+						'aria-label': _('Fullscreen live view'),
+						'click': function() { requestFsSafe(rootEl, null); }
 					}, _('⛶ Fullscreen'))
 				])
 			]),
-			httpsBanner,
 			contentHost
 		]);
+		self._rootEl = rootEl;
 
-		window.addEventListener('beforeunload', function() { self.stopAllStreams(); });
+		self._onBeforeUnload = function() { self.stopAllStreams(); };
+		window.addEventListener('beforeunload', self._onBeforeUnload);
 
 		renderLiveWall();
 		return rootEl;

@@ -133,6 +133,9 @@ pathDefaults:
 paths:
 YML
 
+# Enforce single-stream-per-camera recording: track canonical base names (stripping _sub/-sub)
+REC_BASES=" "
+
 emit_camera() {
 	local sec="$1"
 	local enabled name source transport record storage segment delete_after
@@ -151,36 +154,49 @@ emit_camera() {
 	[ -n "$name" ] || return 0
 	[ -n "$source" ] || return 0
 
+	local base_name
+	base_name=$(printf '%s' "$name" | tr 'A-Z' 'a-z' | sed -E 's/[_-]sub$//')
+
 	local rec_flag="no"
 	local rec_dir="${POOL_MOUNT}/recordings"
 
 	if [ "$record" -eq 1 ]; then
-		case "$storage" in
-			pool)
-				if [ "$POOL_READY" = "1" ]; then
-					rec_dir="${POOL_MOUNT}/recordings"; rec_flag="yes"
-				elif [ "$SSD_READY" = "1" ]; then
-					rec_dir="${SSD_MOUNT}/recordings"; rec_flag="yes"
-				elif [ "$HDD_READY" = "1" ]; then
-					rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
-				fi
+		case "$REC_BASES" in
+			*" ${base_name} "*)
+				logger -t cctv-nvr "WARNING: Skipping duplicate recording on $name (camera '$base_name' already records another stream; only one stream per camera allowed)"
+				rec_flag="no"
 				;;
-			ssd)
-				if [ "$SSD_READY" = "1" ]; then
-					rec_dir="${SSD_MOUNT}/recordings"; rec_flag="yes"
-				elif [ "$HDD_READY" = "1" ]; then
-					rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
-				fi
-				;;
-			hdd)
-				if [ "$HDD_READY" = "1" ]; then
-					rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
+			*)
+				case "$storage" in
+					pool)
+						if [ "$POOL_READY" = "1" ]; then
+							rec_dir="${POOL_MOUNT}/recordings"; rec_flag="yes"
+						elif [ "$SSD_READY" = "1" ]; then
+							rec_dir="${SSD_MOUNT}/recordings"; rec_flag="yes"
+						elif [ "$HDD_READY" = "1" ]; then
+							rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
+						fi
+						;;
+					ssd)
+						if [ "$SSD_READY" = "1" ]; then
+							rec_dir="${SSD_MOUNT}/recordings"; rec_flag="yes"
+						elif [ "$HDD_READY" = "1" ]; then
+							rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
+						fi
+						;;
+					hdd)
+						if [ "$HDD_READY" = "1" ]; then
+							rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
+						fi
+						;;
+				esac
+				if [ "$rec_flag" = "yes" ]; then
+					REC_BASES="${REC_BASES}${base_name} "
+				else
+					logger -t cctv-nvr "WARNING: Camera $name recording paused (no external storage mounted; protecting internal NAND flash)"
 				fi
 				;;
 		esac
-		if [ "$rec_flag" = "no" ]; then
-			logger -t cctv-nvr "WARNING: Camera $name recording paused (no external storage mounted; protecting internal NAND flash)"
-		fi
 	fi
 
 	local esc_source

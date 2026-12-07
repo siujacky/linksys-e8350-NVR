@@ -56,5 +56,13 @@
 			"type": "view",
 			"path": "cctv_nvr/recordings"
 		}
+	},
+	"admin/cctv_nvr/firmware": {
+		"title": "Firmware & Updates",
+		"order": 7,
+		"action": {
+			"type": "view",
+			"path": "cctv_nvr/firmware"
+		}
 	}
 }

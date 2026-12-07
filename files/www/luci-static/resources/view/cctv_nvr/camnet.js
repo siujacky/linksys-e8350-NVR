@@ -19,6 +19,13 @@ var callSetStatic = rpc.declare({ object: 'luci.cctv_nvr', method: 'set_static_l
 var callOpenProxy = rpc.declare({ object: 'luci.cctv_nvr', method: 'open_cam_proxy', params: ['ip', 'cam_port', 'mac'], expect: {} });
 var callCloseProxy = rpc.declare({ object: 'luci.cctv_nvr', method: 'close_cam_proxy', params: ['section'], expect: {} });
 var callSetWifi = rpc.declare({ object: 'luci.cctv_nvr', method: 'set_cam_wifi', params: ['enabled', 'ssid', 'key', 'channel'], expect: {} });
+var SR_ONLY_STYLE = 'position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0';
+
+function getWebrtcBase(host, webrtcPort) {
+	return (window.location.protocol === 'https:')
+		? (window.location.origin + '/mtx-webrtc')
+		: ('http://' + host + ':' + webrtcPort);
+}
 
 function escapeWifiQR(s) {
 	return String(s || '').replace(/([\\;,:"])/g, '\\$1');
@@ -28,27 +35,41 @@ function buildWifiQrPayload(ssid, key) {
 	return 'WIFI:T:WPA;S:' + escapeWifiQR(ssid) + ';P:' + escapeWifiQR(key) + ';;';
 }
 
-function renderQrSvgNode(payload, pixelSize) {
+function renderQrSvgNode(payload, pixelSize, ariaLabel) {
 	var svg = uqr.renderSVG(payload, {
 		pixelSize: pixelSize || 4,
 		whiteColor: '#ffffff',
 		blackColor: '#000000'
 	});
-	return Object.assign(E(svg), { style: 'width:100%;height:auto;display:block;border-radius:6px' });
+	var el = Object.assign(E(svg), { style: 'width:100%;height:auto;display:block;border-radius:6px' });
+	if (el && el.setAttribute) {
+		el.setAttribute('role', 'img');
+		el.setAttribute('aria-label', ariaLabel || _('Camera Wi-Fi QR code'));
+	}
+	return el;
 }
 
+var _jsQrPromise = null;
 function loadJsQrFallback() {
 	if (window.jsQR) return Promise.resolve(window.jsQR);
-	return new Promise(function(resolve, reject) {
+	if (_jsQrPromise) return _jsQrPromise;
+	_jsQrPromise = new Promise(function(resolve, reject) {
 		var s = document.createElement('script');
 		s.src = L.resource('cctv_nvr/jsqr.min.js');
 		s.onload = function() {
 			if (window.jsQR) resolve(window.jsQR);
-			else reject(new Error('jsQR failed to initialize'));
+			else {
+				_jsQrPromise = null;
+				reject(new Error('jsQR failed to initialize'));
+			}
 		};
-		s.onerror = function() { reject(new Error('Failed to load jsqr.min.js')); };
+		s.onerror = function() {
+			_jsQrPromise = null;
+			reject(new Error('Failed to load jsqr.min.js'));
+		};
 		document.head.appendChild(s);
 	});
+	return _jsQrPromise;
 }
 
 function parseCameraQrText(raw) {
@@ -130,7 +151,7 @@ return view.extend({
 	showWifiLargeQrModal: function(ssid, key) {
 		var payload = buildWifiQrPayload(ssid, key);
 		var qrBox = E('div', { 'style': 'max-width:290px;margin:14px auto;padding:16px;background:#fff;border:1px solid #e5e5ea;border-radius:16px' });
-		dom.content(qrBox, renderQrSvgNode(payload, 8));
+		dom.content(qrBox, renderQrSvgNode(payload, 8, _('Camera Wi-Fi QR code for SSID ') + ssid));
 		ui.showModal(_('Camera Wi-Fi QR Code (Hold 15–35 cm From Lens)'), [
 			E('p', {}, _('Hold your screen 15–35 cm in front of a freshly-reset cctv-sd (vf-qrsetup), Thingino, OpenIPC, or ESP32-CAM lens to pair it straight to your isolated Camera Wi-Fi.')),
 			qrBox,
@@ -138,7 +159,7 @@ return view.extend({
 				E('strong', {}, 'SSID: '), E('code', {}, ssid), ' · ',
 				E('strong', {}, 'WPA2 Key: '), E('code', {}, key)
 			]),
-			E('div', { 'class': 'right' }, E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Done')))
+			E('div', { 'class': 'right' }, E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Done')))
 		]);
 	},
 
@@ -148,20 +169,34 @@ return view.extend({
 		var rafId = null;
 		var stopped = false;
 
-		function stopCamera() {
-			stopped = true;
-			if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
-			if (streamRef) { streamRef.getTracks().forEach(function(t) { t.stop(); }); streamRef = null; }
+		function onEscKey(ev) {
+			if (ev && ev.key === 'Escape') stopCamera();
+		}
+		function onUnload() {
+			stopCamera();
 		}
 
-		var statusEl = E('div', { 'style': 'margin:8px 0;color:#0071e3;font-weight:600;font-size:13px' },
+		function stopCamera() {
+			stopped = true;
+			window.removeEventListener('keydown', onEscKey);
+			window.removeEventListener('beforeunload', onUnload);
+			if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+			if (streamRef) { streamRef.getTracks().forEach(function(t) { t.stop(); }); streamRef = null; }
+			try { videoEl.srcObject = null; } catch (e) {}
+		}
+
+		var statusEl = E('div', { 'role': 'status', 'aria-live': 'polite', 'style': 'margin:8px 0;color:#0071e3;font-weight:600;font-size:13px' },
 			_('Initializing QR scanner (BarcodeDetector + jsQR fallback)...'));
 		var videoEl = E('video', {
 			'autoplay': 'autoplay', 'playsinline': 'playsinline', 'muted': 'muted',
+			'width': '640', 'height': '360',
 			'style': 'width:100%;max-height:260px;background:#000;border-radius:12px;display:none'
 		});
 		var canvasEl = document.createElement('canvas');
 		var resultBox = E('div', { 'style': 'margin-top:12px' });
+
+		window.addEventListener('keydown', onEscKey);
+		window.addEventListener('beforeunload', onUnload);
 
 		function handleDecoded(rawText) {
 			stopCamera();
@@ -179,21 +214,26 @@ return view.extend({
 
 			dom.content(resultBox, [
 				E('table', { 'class': 'table' }, [
-					E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Raw QR')), E('td', { 'class': 'td' }, E('code', {}, parsed.raw))]),
-					E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('MAC Address')), E('td', { 'class': 'td' }, E('code', {}, parsed.mac || '(not in QR)'))]),
-					E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Serial / UID')), E('td', { 'class': 'td' }, E('code', {}, parsed.serial || '-'))]),
-					E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Password / Verify Code')), E('td', { 'class': 'td' }, E('code', {}, parsed.password || '(enter manually)'))]),
-					E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td' }, _('Camera LAN Match')),
-						E('td', { 'class': 'td' }, matchedClient
-							? E('strong', { 'style': 'color:#1f8a3b' }, _('Online at ') + matchedClient.ip)
-							: E('span', { 'style': 'color:#6e6e73' }, _('Not matched yet — pre-pin static IP or select IP in Adopt Wizard.')))
+					E('caption', { 'style': SR_ONLY_STYLE }, _('Decoded camera QR sticker details')),
+					E('tbody', {}, [
+						E('tr', { 'class': 'tr' }, [E('th', { 'scope': 'row', 'class': 'td' }, _('Raw QR')), E('td', { 'class': 'td' }, E('code', {}, parsed.raw))]),
+						E('tr', { 'class': 'tr' }, [E('th', { 'scope': 'row', 'class': 'td' }, _('MAC Address')), E('td', { 'class': 'td' }, E('code', {}, parsed.mac || '(not in QR)'))]),
+						E('tr', { 'class': 'tr' }, [E('th', { 'scope': 'row', 'class': 'td' }, _('Serial / UID')), E('td', { 'class': 'td' }, E('code', {}, parsed.serial || '-'))]),
+						E('tr', { 'class': 'tr' }, [E('th', { 'scope': 'row', 'class': 'td' }, _('Password / Verify Code')), E('td', { 'class': 'td' }, E('code', {}, parsed.password || '(enter manually)'))]),
+						E('tr', { 'class': 'tr' }, [
+							E('th', { 'scope': 'row', 'class': 'td' }, _('Camera LAN Match')),
+							E('td', { 'class': 'td' }, matchedClient
+								? E('strong', { 'style': 'color:#1f8a3b' }, _('Online at ') + matchedClient.ip)
+								: E('span', { 'style': 'color:var(--nvr-muted,#6e6e73)' }, _('Not matched yet — pre-pin static IP or select IP in Adopt Wizard.')))
+						])
 					])
 				]),
 				E('div', { 'style': 'margin-top:12px;display:flex;gap:8px;flex-wrap:wrap' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button-apply',
 						'click': function() {
+							stopCamera();
 							ui.hideModal();
 							var targetClient = matchedClient || {
 								ip: (pageData.clients && pageData.clients.length > 0) ? pageData.clients[0].ip : '10.10.20.100',
@@ -204,8 +244,10 @@ return view.extend({
 						}
 					}, _('Continue to 1-Click Adopt')),
 					parsed.mac ? E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button-action',
 						'click': function() {
+							stopCamera();
 							ui.hideModal();
 							self.showStaticModal({
 								mac: parsed.mac,
@@ -218,14 +260,16 @@ return view.extend({
 			]);
 		}
 
-		var fileInput = E('input', { 'type': 'file', 'accept': 'image/*', 'capture': 'environment', 'style': 'margin-top:6px' });
+		var fileInput = E('input', { 'id': 'nvr-qr-photo-file', 'type': 'file', 'accept': 'image/*', 'capture': 'environment', 'style': 'margin-top:6px' });
 		fileInput.addEventListener('change', function() {
 			var f = fileInput.files && fileInput.files[0];
 			if (!f) return;
 			statusEl.style.color = '#0071e3';
 			statusEl.textContent = _('Decoding QR code from photo...');
+			var objUrl = URL.createObjectURL(f);
 			var img = new Image();
 			img.onload = function() {
+				URL.revokeObjectURL(objUrl);
 				var scale = Math.min(1, 1024 / Math.max(img.width, img.height));
 				canvasEl.width = Math.max(1, Math.round(img.width * scale));
 				canvasEl.height = Math.max(1, Math.round(img.height * scale));
@@ -240,41 +284,58 @@ return view.extend({
 					statusEl.style.color = '#d70015'; statusEl.textContent = _('QR decoder error: ') + err.message;
 				});
 			};
-			img.src = URL.createObjectURL(f);
+			img.onerror = function() {
+				URL.revokeObjectURL(objUrl);
+				statusEl.style.color = '#d70015';
+				statusEl.textContent = _('Failed to read selected image.');
+			};
+			img.src = objUrl;
 		});
 
 		ui.showModal(_('Scan Camera Body Sticker QR'), [
 			E('p', {}, _('Scan the QR label on Hikvision, Dahua, Reolink, Tapo, or generic IP cameras to auto-fill MAC, Serial & Verification Code. Works live over HTTPS or via Photo on HTTP.')),
 			statusEl, videoEl,
-			E('div', { 'style': 'margin-top:10px;padding:10px 12px;background:#f5f5f7;border:1px solid rgba(0,0,0,0.08);border-radius:12px' }, [
-				E('strong', { 'style': 'font-size:13px' }, _('Take or Upload Photo of QR Sticker: ')), fileInput
+			E('div', { 'style': 'margin-top:10px;padding:10px 12px;background:var(--nvr-card-subtle,#f5f5f7);border:1px solid var(--nvr-border,rgba(0,0,0,0.08));border-radius:12px' }, [
+				E('label', { 'for': 'nvr-qr-photo-file', 'style': 'font-size:13px;font-weight:700' }, _('Take or Upload Photo of QR Sticker: ')), fileInput
 			]),
 			resultBox,
 			E('div', { 'class': 'right', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn', 'click': function() { stopCamera(); ui.hideModal(); } }, _('Close'))
+				E('button', { 'type': 'button', 'class': 'btn', 'click': function() { stopCamera(); ui.hideModal(); } }, _('Close'))
 			])
 		]);
 
 		if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
 			navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } } }).then(function(stream) {
-				if (stopped) { stream.getTracks().forEach(function(t) { t.stop(); }); return; }
-				streamRef = stream; videoEl.srcObject = stream; videoEl.style.display = 'block'; videoEl.play();
+				if (stopped || !document.body.contains(videoEl)) {
+					stream.getTracks().forEach(function(t) { t.stop(); });
+					stopCamera();
+					return;
+				}
+				streamRef = stream;
+				videoEl.srcObject = stream;
+				videoEl.style.display = 'block';
+				Promise.resolve(videoEl.play()).catch(function() {});
 				var detector = null;
 				if (typeof window.BarcodeDetector === 'function') {
 					try { detector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { detector = null; }
 				}
 				function startLoop(jsQrFn) {
-					statusEl.textContent = detecto
+					if (stopped || !document.body.contains(videoEl)) { stopCamera(); return; }
+					statusEl.textContent = detector
 						? _('Live scanner ready (BarcodeDetector) — align sticker QR in frame')
 						: _('Live scanner ready (jsQR) — align sticker QR in frame');
 					function tick() {
-						if (stopped) return;
+						if (stopped || !document.body.contains(videoEl)) { stopCamera(); return; }
 						if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
 							if (detector) {
 								detector.detect(videoEl).then(function(codes) {
-									if (!stopped && codes && codes.length > 0 && codes[0].rawValue) handleDecoded(codes[0].rawValue);
-									else if (!stopped) rafId = requestAnimationFrame(tick);
-								}).catch(function() { if (!stopped) rafId = requestAnimationFrame(tick); });
+									if (stopped || !document.body.contains(videoEl)) { stopCamera(); return; }
+									if (codes && codes.length > 0 && codes[0].rawValue) handleDecoded(codes[0].rawValue);
+									else rafId = requestAnimationFrame(tick);
+								}).catch(function() {
+									if (!stopped && document.body.contains(videoEl)) rafId = requestAnimationFrame(tick);
+									else stopCamera();
+								});
 								return;
 							} else if (jsQrFn) {
 								canvasEl.width = videoEl.videoWidth; canvasEl.height = videoEl.videoHeight;
@@ -289,12 +350,19 @@ return view.extend({
 					rafId = requestAnimationFrame(tick);
 				}
 				if (detector) startLoop(null);
-				else loadJsQrFallback().then(startLoop).catch(function() { statusEl.textContent = _('Use "Take or Upload Photo" below.'); });
+				else loadJsQrFallback().then(startLoop).catch(function() {
+					stopCamera();
+					videoEl.style.display = 'none';
+					statusEl.style.color = '#b85d00';
+					statusEl.textContent = _('Use "Take or Upload Photo" below.');
+				});
 			}).catch(function() {
+				stopCamera();
 				statusEl.style.color = '#b85d00';
-				statusEl.textContent = _('Live camera needs HTTPS (https://' + window.location.hostname + '/). Use "Take or Upload Photo" below.');
+				statusEl.textContent = _('Live camera needs HTTPS') + ' (https://' + window.location.hostname + '/). ' + _('Use "Take or Upload Photo" below.');
 			});
 		} else {
+			stopCamera();
 			statusEl.style.color = '#b85d00';
 			statusEl.textContent = _('Live camera needs HTTPS. Use "Take or Upload Photo" below.');
 		}
@@ -309,34 +377,33 @@ return view.extend({
 		var qr = qrPrefill || {};
 		var detectedCctvSd = !!(onvifInfo.is_cctv_sd || client.cam_type === 'cctv_sd');
 
-		var ipInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': client.ip || '10.10.20.100' });
-		var userInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': qr.user || 'admin' });
-		var passInput = E('input', { 'type': 'password', 'class': 'cbi-input-text', 'value': qr.password || '', 'placeholder': 'Leave blank if fresh cctv-sd' });
-		var syncNtpChk = E('input', { 'type': 'checkbox', 'checked': 'checked' });
+		var ipInput = E('input', { 'id': 'nvr-adopt-ip', 'type': 'text', 'class': 'cbi-input-text', 'value': client.ip || '10.10.20.100' });
+		var userInput = E('input', { 'id': 'nvr-adopt-user', 'type': 'text', 'class': 'cbi-input-text', 'value': qr.user || 'admin' });
+		var passInput = E('input', { 'id': 'nvr-adopt-pass', 'type': 'password', 'class': 'cbi-input-text', 'value': qr.password || '', 'placeholder': 'Leave blank if fresh cctv-sd' });
+		var syncNtpChk = E('input', { 'id': 'nvr-adopt-ntp', 'type': 'checkbox', 'checked': 'checked' });
 
 		var defaultCamName = self.pickNextCamName(pageData.cameras);
-		var nameInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': defaultCamName });
+		var nameInput = E('input', { 'id': 'nvr-adopt-name', 'type': 'text', 'class': 'cbi-input-text', 'value': defaultCamName });
 		var mainSrcInput = E('input', {
-			'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%',
+			'id': 'nvr-adopt-main', 'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%',
 			'value': qr.rtsp || '', 'placeholder': 'Click Auto-Detect above or paste rtsp://...'
 		});
 		var subSrcInput = E('input', {
-			'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%',
+			'id': 'nvr-adopt-sub', 'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%',
 			'placeholder': '(Optional) Sub-stream URL -> /' + defaultCamName + '_sub'
 		});
-		var pinChk = E('input', { 'type': 'checkbox', 'checked': client.mac ? 'checked' : null });
+		var pinChk = E('input', { 'id': 'nvr-adopt-pin', 'type': 'checkbox', 'checked': client.mac ? 'checked' : null });
 		var staticIpInput = E('input', {
-			'type': 'text', 'class': 'cbi-input-text',
+			'id': 'nvr-adopt-static-ip', 'type': 'text', 'class': 'cbi-input-text',
+			'aria-label': _('Pinned static IP address'),
 			'value': (client.ip && /^10\.10\.20\./.test(client.ip)) ? client.ip : self.pickNextStaticIp(pageData.clients)
 		});
-		var recChk = E('input', { 'type': 'checkbox', 'checked': 'checked' });
-		var lockWebUiChk = E('input', { 'type': 'checkbox', 'checked': 'checked' });
-		var cctvSdRow = E('tr', { 'class': 'tr', 'style': detectedCctvSd ? '' : 'display:none' }, [
-			E('td', { 'class': 'td' }, _('Managed Mode (cctv-sd)')),
-			E('td', { 'class': 'td' }, [
-				lockWebUiChk, ' ',
-				E('strong', { 'style': 'color:#6e38c9' }, _('Adopt & Disable Camera Web UI ("Adopted — use NVR to configure")'))
-			])
+		var recChk = E('input', { 'id': 'nvr-adopt-rec', 'type': 'checkbox', 'checked': 'checked' });
+		var lockWebUiChk = E('input', { 'id': 'nvr-adopt-lock', 'type': 'checkbox', 'checked': 'checked' });
+		var cctvSdLabel = E('label', { 'for': 'nvr-adopt-lock', 'style': detectedCctvSd ? '' : 'display:none' }, _('Managed Mode (cctv-sd)'));
+		var cctvSdControl = E('div', { 'style': detectedCctvSd ? '' : 'display:none' }, [
+			lockWebUiChk, ' ',
+			E('strong', { 'style': 'color:#6e38c9' }, _('Adopt & Disable Camera Web UI ("Adopted — use NVR to configure")'))
 		]);
 
 		var proxyPreview = E('code', { 'style': 'font-size:12.5px;color:#1f8a3b;font-weight:600' },
@@ -348,21 +415,25 @@ return view.extend({
 			subSrcInput.placeholder = '(Optional) Sub-stream URL -> /' + clean + '_sub';
 		});
 
-		var probeBox = E('div', { 'style': 'margin:10px 0;padding:12px;background:#f5f5f7;border:1px solid rgba(0,0,0,0.08);border-radius:12px' },
-			E('span', { 'style': 'color:#6e6e73;font-size:13px' }, _('Click "Auto-Detect Streams & Live Snapshot" to detect cctv-sd, ONVIF, or RTSP streams automatically.')));
+		var probeBox = E('div', { 'role': 'status', 'aria-live': 'polite', 'style': 'margin:10px 0;padding:12px;background:var(--nvr-card-subtle,#f5f5f7);border:1px solid var(--nvr-border,rgba(0,0,0,0.08));border-radius:12px' },
+			E('span', { 'style': 'color:var(--nvr-muted,#6e6e73);font-size:13px' }, _('Click "Auto-Detect Streams & Live Snapshot" to detect cctv-sd, ONVIF, or RTSP streams automatically.')));
 
+		var probeBtn;
 		function runProbe() {
+			if (probeBtn) probeBtn.disabled = true;
 			dom.content(probeBox, E('p', { 'class': 'spinning' },
 				_('Probing ') + ipInput.value + _(' (cctv-sd + ONVIF + fast RTSP DESCRIBE)...')));
 			callProbeCamera(ipInput.value, userInput.value, passInput.value, onvifInfo.xaddr || '', !!syncNtpChk.checked).then(function(r) {
+				if (probeBtn) probeBtn.disabled = false;
 				if (r && r.is_cctv_sd) {
 					detectedCctvSd = true;
-					cctvSdRow.style.display = '';
+					cctvSdLabel.style.display = '';
+					cctvSdControl.style.display = '';
 				}
 				if (!r || !r.streams || r.streams.length === 0) {
 					dom.content(probeBox, [
 						E('div', { 'style': 'color:#d70015;font-weight:600' }, (r && r.output) || _('No streams detected.')),
-						E('small', { 'style': 'color:#6e6e73' }, (r && r.notes ? r.notes.join(' · ') : ''))
+						E('small', { 'style': 'color:var(--nvr-muted,#6e6e73)' }, (r && r.notes ? r.notes.join(' · ') : ''))
 					]);
 					return;
 				}
@@ -388,8 +459,8 @@ return view.extend({
 				});
 				if (r.snapshot_b64) {
 					parts.push(E('div', { 'style': 'margin-top:10px;text-align:center' }, [
-						E('img', { 'src': r.snapshot_b64, 'style': 'max-width:100%;max-height:200px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.12)' }),
-						E('div', { 'style': 'font-size:11.5px;color:#6e6e73;margin-top:4px' }, _('Live Snapshot Confirmed'))
+						E('img', { 'src': r.snapshot_b64, 'alt': _('Live camera snapshot'), 'style': 'max-width:100%;max-height:200px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.12)' }),
+						E('div', { 'style': 'font-size:11.5px;color:var(--nvr-muted,#6e6e73);margin-top:4px' }, _('Live Snapshot Confirmed'))
 					]));
 				} else {
 					parts.push(E('div', { 'style': 'margin-top:6px;font-size:12px;color:#1f8a3b' },
@@ -397,106 +468,122 @@ return view.extend({
 				}
 				dom.content(probeBox, parts);
 			}).catch(function(err) {
-				dom.content(probeBox, E('div', { 'style': 'color:#d70015' }, _('Probe error: ') + err.message));
+				if (probeBtn) probeBtn.disabled = false;
+				dom.content(probeBox, E('div', { 'style': 'color:#d70015' }, _('Probe error: ') + String((err && err.message) || err)));
 			});
 		}
 
+		probeBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button-action', 'click': runProbe }, _('Auto-Detect Streams & Live Snapshot'));
+
+		var adoptBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button-apply',
+			'click': function() {
+				adoptBtn.disabled = true;
+				var pinIp = (pinChk.checked && client.mac) ? staticIpInput.value.trim() : '';
+				var promise;
+				if (detectedCctvSd) {
+					promise = callCctvSdAdopt(
+						nameInput.value.trim(), ipInput.value.trim(), client.mac || '', pinIp,
+						userInput.value.trim() || 'admin', passInput.value,
+						!!lockWebUiChk.checked, !!recChk.checked, 'pool'
+					);
+				} else {
+					promise = callAdoptCamera(
+						nameInput.value.trim(), client.mac || '', pinIp,
+						mainSrcInput.value.trim(), subSrcInput.value.trim(),
+						'tcp', !!recChk.checked, 'pool'
+					);
+				}
+				promise.then(function(r) {
+					adoptBtn.disabled = false;
+					ui.hideModal();
+					if (r && r.code === 0) {
+						var rtspFinal = apple.rtspProxyUrl(host, r.rtsp_port || rtspPort, r.name);
+						var webrtcFinal = getWebrtcBase(host, r.webrtc_port || webrtcPort) + '/' + encodeURIComponent(r.name) + '/';
+						ui.addNotification(null, E('div', {}, [
+							E('p', { 'style': 'font-weight:600;color:#1f8a3b' }, r.output),
+							E('p', {}, [
+								E('strong', {}, _('Home LAN RTSP: ')), E('code', {}, rtspFinal), ' ',
+								E('a', { 'class': 'btn cbi-button-action', 'href': webrtcFinal, 'target': '_blank', 'rel': 'noopener noreferrer' }, _('Open WebRTC Live View'))
+							])
+						]), 'info');
+						setTimeout(function() { window.location.reload(); }, 900);
+					} else {
+						ui.addNotification(null, E('p', {}, (r && r.output) || _('Adoption failed.')), 'danger');
+					}
+				}).catch(function(err) {
+					adoptBtn.disabled = false;
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, _('Adoption error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('1-Click Adopt Camera'));
+
 		ui.showModal(_('1-Click Camera Adoption Wizard'), [
 			E('h4', { 'style': 'margin-top:0' }, _('1. Auto-Detect Streams & Live Snapshot')),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td', 'width': '34%' }, _('Camera IP')), E('td', { 'class': 'td' }, ipInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Username')), E('td', { 'class': 'td' }, userInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Password / Verify Code')), E('td', { 'class': 'td' }, passInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('NTP Clock Sync')), E('td', { 'class': 'td' }, [syncNtpChk, ' ', _('Sync camera clock to router (10.10.20.1)')])])
+			E('div', { 'class': 'nvr-form-grid' }, [
+				E('label', { 'for': 'nvr-adopt-ip' }, _('Camera IP')), ipInput,
+				E('label', { 'for': 'nvr-adopt-user' }, _('Username')), userInput,
+				E('label', { 'for': 'nvr-adopt-pass' }, _('Password / Verify Code')), passInput,
+				E('label', { 'for': 'nvr-adopt-ntp' }, _('NTP Clock Sync')), E('div', {}, [syncNtpChk, ' ', _('Sync camera clock to router (10.10.20.1)')])
 			]),
-			E('div', { 'style': 'margin:10px 0' }, [
-				E('button', { 'class': 'btn cbi-button-action', 'click': runProbe }, _('Auto-Detect Streams & Live Snapshot'))
-			]),
+			E('div', { 'style': 'margin:10px 0' }, [probeBtn]),
 			probeBox,
 
 			E('h4', {}, _('2. Name, Pin Static IP & Proxy to Home LAN')),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td', 'width': '34%' }, _('Stream Name')), E('td', { 'class': 'td' }, nameInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Home LAN RTSP URL')), E('td', { 'class': 'td' }, proxyPreview)]),
-				cctvSdRow,
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Main Stream RTSP')), E('td', { 'class': 'td' }, mainSrcInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Sub Stream (Optional)')), E('td', { 'class': 'td' }, subSrcInput)]),
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td' }, _('Pin Static IP')),
-					E('td', { 'class': 'td' }, [
-						pinChk, ' ', staticIpInput,
-						E('small', { 'style': 'display:block;color:#6e6e73;margin-top:3px' }, client.mac ? ('MAC: ' + client.mac) : _('No MAC detected'))
-					])
+			E('div', { 'class': 'nvr-form-grid' }, [
+				E('label', { 'for': 'nvr-adopt-name' }, _('Stream Name')), nameInput,
+				E('span', { 'style': 'font-weight:500' }, _('Home LAN RTSP URL')), proxyPreview,
+				cctvSdLabel, cctvSdControl,
+				E('label', { 'for': 'nvr-adopt-main' }, _('Main Stream RTSP')), mainSrcInput,
+				E('label', { 'for': 'nvr-adopt-sub' }, _('Sub Stream (Optional)')), subSrcInput,
+				E('label', { 'for': 'nvr-adopt-pin' }, _('Pin Static IP')),
+				E('div', {}, [
+					pinChk, ' ', staticIpInput,
+					E('small', { 'style': 'display:block;color:var(--nvr-muted,#6e6e73);margin-top:3px' }, client.mac ? ('MAC: ' + client.mac) : _('No MAC detected'))
 				]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Record')), E('td', { 'class': 'td' }, [recChk, ' ', _('Record main stream to Seamless Pool (/mnt/nvr)')])])
+				E('label', { 'for': 'nvr-adopt-rec' }, _('Record')), E('div', {}, [recChk, ' ', _('Record main stream to Seamless Pool (/mnt/nvr)')])
 			]),
 
 			E('div', { 'class': 'right', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
+				E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
 				' ',
-				E('button', {
-					'class': 'btn cbi-button-apply',
-					'click': function() {
-						var pinIp = (pinChk.checked && client.mac) ? staticIpInput.value.trim() : '';
-						var promise;
-						if (detectedCctvSd) {
-							promise = callCctvSdAdopt(
-								nameInput.value.trim(), ipInput.value.trim(), client.mac || '', pinIp,
-								userInput.value.trim() || 'admin', passInput.value,
-								!!lockWebUiChk.checked, !!recChk.checked, 'pool'
-							);
-						} else {
-							promise = callAdoptCamera(
-								nameInput.value.trim(), client.mac || '', pinIp,
-								mainSrcInput.value.trim(), subSrcInput.value.trim(),
-								'tcp', !!recChk.checked, 'pool'
-							);
-						}
-						promise.then(function(r) {
-							ui.hideModal();
-							if (r && r.code === 0) {
-								var rtspFinal = apple.rtspProxyUrl(host, r.rtsp_port || rtspPort, r.name);
-								var webrtcFinal = 'http://' + host + ':' + (r.webrtc_port || webrtcPort) + '/' + encodeURIComponent(r.name) + '/';
-								ui.addNotification(null, E('div', {}, [
-									E('p', { 'style': 'font-weight:600;color:#1f8a3b' }, r.output),
-									E('p', {}, [
-										E('strong', {}, _('Home LAN RTSP: ')), E('code', {}, rtspFinal), ' ',
-										E('a', { 'class': 'btn cbi-button-action', 'href': webrtcFinal, 'target': '_blank' }, _('Open WebRTC Live View'))
-									])
-								]), 'info');
-								setTimeout(function() { window.location.reload(); }, 900);
-							} else {
-								ui.addNotification(null, E('p', {}, (r && r.output) || _('Adoption failed.')), 'danger');
-							}
-						});
-					}
-				}, _('1-Click Adopt Camera'))
+				adoptBtn
 			])
 		]);
 	},
 
 	showStaticModal: function(client) {
-		var ipInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': client.ip || '10.10.20.11' });
-		var nameInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': client.static_name || client.hostname || 'cam1' });
+		var ipInput = E('input', { 'id': 'nvr-static-ip', 'type': 'text', 'class': 'cbi-input-text', 'value': client.ip || '10.10.20.11' });
+		var nameInput = E('input', { 'id': 'nvr-static-name', 'type': 'text', 'class': 'cbi-input-text', 'value': client.static_name || client.hostname || 'cam1' });
+		var saveBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button-apply',
+			'click': function() {
+				saveBtn.disabled = true;
+				callSetStatic(client.mac || '', ipInput.value, nameInput.value).then(function(r) {
+					saveBtn.disabled = false;
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, (r && r.output) || 'Done.'), (r && r.code === 0) ? 'info' : 'danger');
+					if (r && r.code === 0) window.location.reload();
+				}).catch(function(err) {
+					saveBtn.disabled = false;
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, _('Static IP error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('Save Reservation'));
 		ui.showModal(_('Pin Permanent Static IP'), [
 			E('p', {}, _('Reserve a permanent IP inside 10.10.20.2 - 10.10.20.254 for this camera.')),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('MAC Address')), E('td', { 'class': 'td' }, E('code', {}, client.mac || '-'))]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Static IP')), E('td', { 'class': 'td' }, ipInput)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Hostname')), E('td', { 'class': 'td' }, nameInput)])
+			E('div', { 'class': 'nvr-form-grid' }, [
+				E('span', { 'style': 'font-weight:500' }, _('MAC Address')), E('code', {}, client.mac || '-'),
+				E('label', { 'for': 'nvr-static-ip' }, _('Static IP')), ipInput,
+				E('label', { 'for': 'nvr-static-name' }, _('Hostname')), nameInput
 			]),
 			E('div', { 'class': 'right', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
-				E('button', {
-					'class': 'btn cbi-button-apply',
-					'click': function() {
-						callSetStatic(client.mac || '', ipInput.value, nameInput.value).then(function(r) {
-							ui.hideModal();
-							ui.addNotification(null, E('p', {}, (r && r.output) || 'Done.'), (r && r.code === 0) ? 'info' : 'danger');
-							if (r && r.code === 0) window.location.reload();
-						});
-					}
-				}, _('Save Reservation'))
+				E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
+				saveBtn
 			])
 		]);
 	},
@@ -509,73 +596,90 @@ return view.extend({
 			: String(client.ip || 'cam').replace(/[^0-9a-zA-Z_-]/g, '-');
 		var previewUrl = origin + '/proxy/' + macSlug + '/';
 
-		var portSelect = E('select', { 'class': 'cbi-input-select' }, [
+		var portSelect = E('select', { 'id': 'nvr-proxy-preset', 'class': 'cbi-input-select' }, [
 			E('option', { 'value': '80' }, '80 · HTTP Camera Web UI'),
 			E('option', { 'value': '443' }, '443 · HTTPS Camera Web UI'),
 			E('option', { 'value': '8000' }, '8000 · Hikvision / SDK'),
 			E('option', { 'value': '8080' }, '8080 · Alternate HTTP'),
 			E('option', { 'value': 'custom' }, 'Custom Port...')
 		]);
-		var customPort = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'value': '80', 'min': '1', 'max': '65535', 'style': 'width:110px' });
+		var customPort = E('input', { 'id': 'nvr-proxy-port', 'type': 'number', 'class': 'cbi-input-text', 'value': '80', 'min': '1', 'max': '65535', 'style': 'width:110px' });
 		portSelect.addEventListener('change', function() { if (portSelect.value !== 'custom') customPort.value = portSelect.value; });
+
+		var openBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button-apply',
+			'click': function() {
+				openBtn.disabled = true;
+				var p = parseInt(customPort.value, 10) || 80;
+				callOpenProxy(client.ip, p, client.mac || '').then(function(r) {
+					openBtn.disabled = false;
+					ui.hideModal();
+					if (r && r.code === 0) {
+						var url = origin + (r.path || ('/proxy/' + macSlug + '/'));
+						ui.addNotification(null, E('div', {}, [
+							E('p', {}, r.output),
+							E('p', {}, E('a', { 'class': 'btn cbi-button-action', 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, _('Open Camera Web UI (') + url + ')'))
+						]), 'info');
+						setTimeout(function() { window.location.reload(); }, 900);
+					} else {
+						ui.addNotification(null, E('p', {}, (r && r.output) || 'Failed to open Nginx proxy.'), 'danger');
+					}
+				}).catch(function(err) {
+					openBtn.disabled = false;
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, _('Proxy error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('Open Nginx Proxy'));
 
 		ui.showModal(_('Open Temporary Camera Web-UI Proxy (Nginx)'), [
 			E('p', {}, _('Reach ') + client.ip + _(' from your Home LAN browser via Nginx reverse proxy while keeping the camera 100% air-gapped from the Internet.')),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Proxy URL')), E('td', { 'class': 'td' }, E('code', { 'style': 'color:#0071e3;font-weight:600' }, previewUrl))]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Port Preset')), E('td', { 'class': 'td' }, portSelect)]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Target Port')), E('td', { 'class': 'td' }, customPort)])
+			E('div', { 'class': 'nvr-form-grid' }, [
+				E('span', { 'style': 'font-weight:500' }, _('Proxy URL')), E('code', { 'style': 'color:#0071e3;font-weight:600' }, previewUrl),
+				E('label', { 'for': 'nvr-proxy-preset' }, _('Port Preset')), portSelect,
+				E('label', { 'for': 'nvr-proxy-port' }, _('Target Port')), customPort
 			]),
 			E('div', { 'class': 'right', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
-				E('button', {
-					'class': 'btn cbi-button-apply',
-					'click': function() {
-						var p = parseInt(customPort.value, 10) || 80;
-						callOpenProxy(client.ip, p, client.mac || '').then(function(r) {
-							ui.hideModal();
-							if (r && r.code === 0) {
-								var url = origin + (r.path || ('/proxy/' + macSlug + '/'));
-								ui.addNotification(null, E('div', {}, [
-									E('p', {}, r.output),
-									E('p', {}, E('a', { 'class': 'btn cbi-button-action', 'href': url, 'target': '_blank' }, _('Open Camera Web UI (') + url + ')'))
-								]), 'info');
-								setTimeout(function() { window.location.reload(); }, 900);
-							} else {
-								ui.addNotification(null, E('p', {}, (r && r.output) || 'Failed to open Nginx proxy.'), 'danger');
-							}
-						});
-					}
-				}, _('Open Nginx Proxy'))
+				E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
+				openBtn
 			])
 		]);
 	},
 
 	showOnboardModal: function(client) {
-		var minsSelect = E('select', { 'class': 'cbi-input-select' }, [
+		var minsSelect = E('select', { 'id': 'nvr-onboard-mins', 'class': 'cbi-input-select' }, [
 			E('option', { 'value': '5' }, '5 minutes'),
 			E('option', { 'value': '10', 'selected': 'selected' }, '10 minutes (Recommended)'),
 			E('option', { 'value': '15' }, '15 minutes'),
 			E('option', { 'value': '30' }, '30 minutes')
 		]);
+		var startBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button-apply',
+			'click': function() {
+				startBtn.disabled = true;
+				callEnableOnboard(client.ip, client.mac || '', parseInt(minsSelect.value, 10) || 10).then(function(r) {
+					startBtn.disabled = false;
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, (r && r.output) || 'Enabled.'), (r && r.code === 0) ? 'info' : 'danger');
+					if (r && r.code === 0) window.location.reload();
+				}).catch(function(err) {
+					startBtn.disabled = false;
+					ui.hideModal();
+					ui.addNotification(null, E('p', {}, _('Onboarding error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('Start Timed Onboarding'));
 		ui.showModal(_('Timed Single-IP Internet Onboarding'), [
 			E('p', {}, _('Temporarily allows ONLY ') + client.ip + _(' to reach the Internet for initial cloud-app pairing (Tapo, Ezviz, Tuya). Automatically locks back down when the timer ends.')),
-			E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Device')), E('td', { 'class': 'td' }, E('code', {}, client.ip + (client.mac ? (' · ' + client.mac) : '')))]),
-				E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, _('Auto-Revoke Timer')), E('td', { 'class': 'td' }, minsSelect)])
+			E('div', { 'class': 'nvr-form-grid' }, [
+				E('span', { 'style': 'font-weight:500' }, _('Device')), E('code', {}, client.ip + (client.mac ? (' · ' + client.mac) : '')),
+				E('label', { 'for': 'nvr-onboard-mins' }, _('Auto-Revoke Timer')), minsSelect
 			]),
 			E('div', { 'class': 'right', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
-				E('button', {
-					'class': 'btn cbi-button-apply',
-					'click': function() {
-						callEnableOnboard(client.ip, client.mac || '', parseInt(minsSelect.value, 10) || 10).then(function(r) {
-							ui.hideModal();
-							ui.addNotification(null, E('p', {}, (r && r.output) || 'Enabled.'), (r && r.code === 0) ? 'info' : 'danger');
-							if (r && r.code === 0) window.location.reload();
-						});
-					}
-				}, _('Start Timed Onboarding'))
+				E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
+				startBtn
 			])
 		]);
 	},
@@ -599,26 +703,39 @@ return view.extend({
 				E('div', { 'style': 'font-weight:700;font-size:14.5px;margin-bottom:8px;color:var(--nvr-green)' },
 					_('New Camera Detected on Isolated Camera LAN')),
 				E('div', {}, newDevs.map(function(nd) {
+					var dismissBtn = E('button', {
+						'type': 'button',
+						'class': 'nvr-btn nvr-btn-sm',
+						'click': function() {
+							dismissBtn.disabled = true;
+							callDismissNew(nd.mac).then(function() {
+								window.location.reload();
+							}).catch(function(err) {
+								dismissBtn.disabled = false;
+								ui.addNotification(null, E('p', {}, _('Dismiss error: ') + String((err && err.message) || err)), 'danger');
+							});
+						}
+					}, _('Dismiss'));
 					return E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0' }, [
 						E('strong', {}, nd.ip),
 						E('span', { 'class': 'nvr-code' }, nd.mac),
 						nd.hostname ? E('span', { 'style': 'color:var(--nvr-muted)' }, nd.hostname) : '',
-						E('button', { 'class': 'nvr-btn nvr-btn-green nvr-btn-sm', 'click': function() { self.showAdoptModal({ ip: nd.ip, mac: nd.mac, hostname: nd.hostname }, d); } }, _('Adopt Now')),
-						E('button', { 'class': 'nvr-btn nvr-btn-sm', 'click': function() { callDismissNew(nd.mac).then(function() { window.location.reload(); }); } }, _('Dismiss'))
+						E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-green nvr-btn-sm', 'click': function() { self.showAdoptModal({ ip: nd.ip, mac: nd.mac, hostname: nd.hostname }, d); } }, _('Adopt Now')),
+						dismissBtn
 					]);
 				}))
 			]);
 		}
 
 		var isoPill = d.isolated
-			? E('span', { 'class': 'nvr-pill nvr-pill-green' }, [E('span', { 'class': 'nvr-dot' }), _('Air-Gapped')])
-			: E('span', { 'class': 'nvr-pill nvr-pill-red' }, [E('span', { 'class': 'nvr-dot' }), _('Check Firewall')]);
+			? E('span', { 'class': 'nvr-pill nvr-pill-green' }, [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), _('Air-Gapped')])
+			: E('span', { 'class': 'nvr-pill nvr-pill-red' }, [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), _('Check Firewall')]);
 
-		var wifiEn = E('input', { 'type': 'checkbox' });
+		var wifiEn = E('input', { 'id': 'nvr-wifi-enabled', 'type': 'checkbox' });
 		if (wifi.enabled) wifiEn.checked = true;
-		var wifiSsid = E('input', { 'type': 'text', 'class': 'nvr-input', 'value': wifi.ssid || 'CCTV-CamNet' });
-		var wifiKey = E('input', { 'type': 'text', 'class': 'nvr-input', 'value': wifi.key || 'CamNet8350!' });
-		var wifiChan = E('select', { 'class': 'nvr-select' }, [
+		var wifiSsid = E('input', { 'id': 'nvr-wifi-ssid', 'type': 'text', 'class': 'nvr-input', 'value': wifi.ssid || 'CCTV-CamNet' });
+		var wifiKey = E('input', { 'id': 'nvr-wifi-key', 'type': 'text', 'class': 'nvr-input', 'value': wifi.key || '', 'placeholder': _('Enter WPA2 password (min 8 chars)') });
+		var wifiChan = E('select', { 'id': 'nvr-wifi-chan', 'class': 'nvr-select' }, [
 			E('option', { 'value': 'auto' }, 'Auto'),
 			E('option', { 'value': '1' }, 'Channel 1'),
 			E('option', { 'value': '6' }, 'Channel 6'),
@@ -627,13 +744,13 @@ return view.extend({
 		wifiChan.value = (['auto', '1', '6', '11'].indexOf(String(wifi.channel)) >= 0) ? String(wifi.channel) : 'auto';
 
 		var wifiQrBox = E('div', { 'style': 'width:154px;padding:10px;background:#fff;border:1px solid rgba(0,0,0,0.08);border-radius:14px;box-shadow:0 2px 10px rgba(0,0,0,0.05)' });
-		function updateWifiQr() { dom.content(wifiQrBox, renderQrSvgNode(buildWifiQrPayload(wifiSsid.value, wifiKey.value), 4)); }
+		function updateWifiQr() { dom.content(wifiQrBox, renderQrSvgNode(buildWifiQrPayload(wifiSsid.value, wifiKey.value), 4, _('Camera Wi-Fi QR code for SSID ') + wifiSsid.value)); }
 		updateWifiQr();
 		wifiSsid.addEventListener('input', updateWifiQr);
 		wifiKey.addEventListener('input', updateWifiQr);
 
 		var cliTableWrap = E('div', {});
-		var onvifStatusEl = E('span', { 'class': 'nvr-card-sub', 'style': 'margin:0' }, '');
+		var onvifStatusEl = E('span', { 'class': 'nvr-card-sub', 'role': 'status', 'aria-live': 'polite', 'style': 'margin:0' }, '');
 
 		function renderClientsTable(clientList) {
 			if (clientList.length === 0) {
@@ -643,13 +760,19 @@ return view.extend({
 				]));
 				return;
 			}
-			dom.content(cliTableWrap, E('div', { 'class': 'nvr-table-wrap' }, E('table', { 'class': 'nvr-table' }, [
+			dom.content(cliTableWrap, E('div', {
+				'class': 'nvr-table-wrap',
+				'tabindex': '0',
+				'role': 'region',
+				'aria-label': _('Discovered and managed cameras')
+			}, E('table', { 'class': 'nvr-table' }, [
+				E('caption', { 'style': SR_ONLY_STYLE }, _('Discovered and managed cameras on isolated camera LAN')),
 				E('thead', {}, E('tr', {}, [
-					E('th', {}, _('Camera IP')),
-					E('th', {}, _('Hardware / Mode')),
-					E('th', {}, _('Lease')),
-					E('th', {}, _('Home LAN RTSP Proxy')),
-					E('th', {}, _('Actions'))
+					E('th', { 'scope': 'col' }, _('Camera IP')),
+					E('th', { 'scope': 'col' }, _('Hardware / Mode')),
+					E('th', { 'scope': 'col' }, _('Lease')),
+					E('th', { 'scope': 'col' }, _('Home LAN RTSP Proxy')),
+					E('th', { 'scope': 'col' }, _('Actions'))
 				])),
 				E('tbody', {}, clientList.map(function(c) {
 					var ov = self.onvifMap[c.ip];
@@ -673,22 +796,24 @@ return view.extend({
 					var actBtns = [];
 					if (c.managed_section) {
 						var mainCam = (c.cameras && c.cameras.length > 0) ? c.cameras[0] : c.managed_section;
-						var wrUrl = 'http://' + host + ':' + webrtcPort + '/' + encodeURIComponent(mainCam) + '/';
+						var wrUrl = getWebrtcBase(host, webrtcPort) + '/' + encodeURIComponent(mainCam) + '/';
 						actBtns.push(E('button', {
+							'type': 'button',
 							'class': 'nvr-btn nvr-btn-primary nvr-btn-sm',
 							'click': function() { sdPanel.openManageModal(c.managed_section, mainCam, wrUrl); }
 						}, _('Manage (PTZ/Settings)')));
 					} else {
 						actBtns.push(E('button', {
+							'type': 'button',
 							'class': 'nvr-btn nvr-btn-primary nvr-btn-sm',
 							'click': function() { self.showAdoptModal(c, d); }
 						}, _('Adopt')));
 					}
 					if (!c.webui_locked) {
-						actBtns.push(E('button', { 'class': 'nvr-btn nvr-btn-soft-blue nvr-btn-sm', 'click': function() { self.showProxyModal(c); } }, _('Web UI')));
+						actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-soft-blue nvr-btn-sm', 'click': function() { self.showProxyModal(c); } }, _('Web UI')));
 					}
-					actBtns.push(E('button', { 'class': 'nvr-btn nvr-btn-sm', 'disabled': !c.mac, 'click': function() { self.showStaticModal(c); } }, _('Static IP')));
-					actBtns.push(E('button', { 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.showOnboardModal(c); } }, _('10m Cloud')));
+					actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'disabled': !c.mac, 'click': function() { self.showStaticModal(c); } }, _('Static IP')));
+					actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.showOnboardModal(c); } }, _('10m Cloud')));
 
 					return E('tr', {}, [
 						E('td', { 'style': 'font-variant-numeric:tabular-nums' }, E('strong', {}, c.ip)),
@@ -706,9 +831,12 @@ return view.extend({
 		}
 		renderClientsTable(clients);
 
+		var discoverBtn;
 		function runOnvifScan() {
+			if (discoverBtn) discoverBtn.disabled = true;
 			onvifStatusEl.textContent = _('Scanning br-camlan (ONVIF WS-Discovery + cctv-sd detect)...');
 			callDiscoverOnvif().then(function(r) {
+				if (discoverBtn) discoverBtn.disabled = false;
 				var devs = (r && r.devices) ? r.devices : [];
 				var merged = clients.slice();
 				var seenIp = {};
@@ -723,9 +851,56 @@ return view.extend({
 				onvifStatusEl.textContent = _('Found ') + devs.length + _(' camera(s) on br-camlan.');
 				renderClientsTable(merged);
 			}).catch(function(err) {
-				onvifStatusEl.textContent = _('Scan error: ') + err.message;
+				if (discoverBtn) discoverBtn.disabled = false;
+				onvifStatusEl.textContent = _('Scan error: ') + String((err && err.message) || err);
 			});
 		}
+
+		discoverBtn = E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-primary', 'click': runOnvifScan }, _('Discover ONVIF / cctv-sd'));
+
+		var saveWifiBtn = E('button', {
+			'type': 'button',
+			'class': 'nvr-btn nvr-btn-primary',
+			'click': function() {
+				saveWifiBtn.disabled = true;
+				callSetWifi(!!wifiEn.checked, wifiSsid.value, wifiKey.value, wifiChan.value).then(function(r) {
+					saveWifiBtn.disabled = false;
+					ui.addNotification(null, E('p', {}, (r && r.output) || 'Updated.'), (r && r.code === 0) ? 'info' : 'danger');
+					if (r && r.code === 0) window.location.reload();
+				}).catch(function(err) {
+					saveWifiBtn.disabled = false;
+					ui.addNotification(null, E('p', {}, _('Wi-Fi update error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('Save Wi-Fi'));
+
+		var lockAllBtn = onboarding.length > 0 ? E('button', {
+			'type': 'button',
+			'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
+			'click': function() {
+				lockAllBtn.disabled = true;
+				callLockdownOnboard('ALL').then(function() {
+					window.location.reload();
+				}).catch(function(err) {
+					lockAllBtn.disabled = false;
+					ui.addNotification(null, E('p', {}, _('Lockdown error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('Lock Down All')) : '';
+
+		var closeAllBtn = proxies.length > 0 ? E('button', {
+			'type': 'button',
+			'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
+			'click': function() {
+				closeAllBtn.disabled = true;
+				callCloseProxy('ALL').then(function() {
+					window.location.reload();
+				}).catch(function(err) {
+					closeAllBtn.disabled = false;
+					ui.addNotification(null, E('p', {}, _('Close proxies error: ') + String((err && err.message) || err)), 'danger');
+				});
+			}
+		}, _('Close All')) : '';
 
 		return E('div', { 'class': 'nvr-apple' }, [
 			E('div', { 'class': 'nvr-hero' }, [
@@ -737,9 +912,9 @@ return view.extend({
 					E('p', { 'class': 'nvr-hero-sub' }, _('Discover, adopt, lock camera WebUI, and control PTZ/settings on your air-gapped Camera LAN'))
 				]),
 				E('div', { 'class': 'nvr-hero-actions' }, [
-					E('button', { 'class': 'nvr-btn nvr-btn-primary', 'click': runOnvifScan }, _('Discover ONVIF / cctv-sd')),
-					E('button', { 'class': 'nvr-btn nvr-btn-soft-blue', 'click': function() { self.showQrScannerModal(d); } }, _('Scan Camera QR')),
-					E('button', { 'class': 'nvr-btn', 'click': function() { window.location.reload(); } }, _('Refresh'))
+					discoverBtn,
+					E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-soft-blue', 'click': function() { self.showQrScannerModal(d); } }, _('Scan Camera QR')),
+					E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': function() { window.location.reload(); } }, _('Refresh'))
 				])
 			]),
 
@@ -781,29 +956,21 @@ return view.extend({
 					]),
 					wifi.exists
 						? E('span', { 'class': wifi.enabled ? 'nvr-pill nvr-pill-green' : 'nvr-pill nvr-pill-gray' },
-							[E('span', { 'class': 'nvr-dot' }), wifi.enabled ? _('Wi-Fi Active') : _('Wi-Fi Off')])
+							[E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), wifi.enabled ? _('Wi-Fi Active') : _('Wi-Fi Off')])
 						: ''
 				]),
 				wifi.exists
 					? E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start' }, [
 						E('div', { 'style': 'flex:1;min-width:260px' }, [
 							E('div', { 'class': 'nvr-form-grid' }, [
-								E('label', {}, _('Enable Camera Wi-Fi')), E('div', {}, [wifiEn, ' ', E('span', { 'style': 'font-size:13px;color:var(--nvr-muted)' }, 'Network: ' + (wifi.network || 'camlan'))]),
-								E('label', {}, _('Wi-Fi SSID')), wifiSsid,
-								E('label', {}, _('WPA2 Password')), wifiKey,
-								E('label', {}, _('2.4 GHz Channel')), wifiChan
+								E('label', { 'for': 'nvr-wifi-enabled' }, _('Enable Camera Wi-Fi')), E('div', {}, [wifiEn, ' ', E('span', { 'style': 'font-size:13px;color:var(--nvr-muted)' }, 'Network: ' + (wifi.network || 'camlan'))]),
+								E('label', { 'for': 'nvr-wifi-ssid' }, _('Wi-Fi SSID')), wifiSsid,
+								E('label', { 'for': 'nvr-wifi-key' }, _('WPA2 Password')), wifiKey,
+								E('label', { 'for': 'nvr-wifi-chan' }, _('2.4 GHz Channel')), wifiChan
 							]),
 							E('div', { 'style': 'margin-top:14px;display:flex;gap:8px;flex-wrap:wrap' }, [
-								E('button', {
-									'class': 'nvr-btn nvr-btn-primary',
-									'click': function() {
-										callSetWifi(!!wifiEn.checked, wifiSsid.value, wifiKey.value, wifiChan.value).then(function(r) {
-											ui.addNotification(null, E('p', {}, (r && r.output) || 'Updated.'), (r && r.code === 0) ? 'info' : 'danger');
-											if (r && r.code === 0) window.location.reload();
-										});
-									}
-								}, _('Save Wi-Fi')),
-								E('button', { 'class': 'nvr-btn', 'click': function() { self.showWifiLargeQrModal(wifiSsid.value, wifiKey.value); } }, _('Enlarge QR for Lens'))
+								saveWifiBtn,
+								E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': function() { self.showWifiLargeQrModal(wifiSsid.value, wifiKey.value); } }, _('Enlarge QR for Lens'))
 							])
 						]),
 						E('div', { 'style': 'text-align:center' }, [
@@ -822,24 +989,38 @@ return view.extend({
 							E('h3', { 'class': 'nvr-card-title' }, _('Timed Cloud Onboarding')),
 							E('p', { 'class': 'nvr-card-sub' }, _('Single-IP temporary Internet windows (auto-revoke)'))
 						]),
-						onboarding.length > 0
-							? E('button', { 'class': 'nvr-btn nvr-btn-danger nvr-btn-sm', 'click': function() { callLockdownOnboard('ALL').then(function() { window.location.reload(); }); } }, _('Lock Down All'))
-							: ''
+						lockAllBtn
 					]),
 					onboarding.length === 0
 						? E('div', { 'class': 'nvr-empty', 'style': 'padding:16px' }, _('All cameras are 100% air-gapped.'))
-						: E('table', { 'class': 'nvr-table' }, [
+						: E('div', { 'class': 'nvr-table-wrap', 'tabindex': '0', 'role': 'region', 'aria-label': _('Timed Cloud Onboarding windows') }, E('table', { 'class': 'nvr-table' }, [
+							E('caption', { 'style': SR_ONLY_STYLE }, _('Active temporary cloud onboarding windows')),
+							E('thead', {}, E('tr', {}, [
+								E('th', { 'scope': 'col' }, _('Camera IP')),
+								E('th', { 'scope': 'col' }, _('Remaining')),
+								E('th', { 'scope': 'col', 'style': 'text-align:right' }, _('Action'))
+							])),
 							E('tbody', {}, onboarding.map(function(ob) {
+								var lockBtn = E('button', {
+									'type': 'button',
+									'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
+									'click': function() {
+										lockBtn.disabled = true;
+										callLockdownOnboard(ob.ip).then(function() {
+											window.location.reload();
+										}).catch(function(err) {
+											lockBtn.disabled = false;
+											ui.addNotification(null, E('p', {}, _('Lockdown error: ') + String((err && err.message) || err)), 'danger');
+										});
+									}
+								}, _('Lock Down'));
 								return E('tr', {}, [
 									E('td', {}, E('strong', {}, ob.ip)),
 									E('td', {}, E('span', { 'class': 'nvr-pill nvr-pill-orange' }, '~' + Math.ceil((ob.remaining_sec || 0) / 60) + 'm left')),
-									E('td', { 'style': 'text-align:right' }, E('button', {
-										'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
-										'click': function() { callLockdownOnboard(ob.ip).then(function() { window.location.reload(); }); }
-									}, _('Lock Down')))
+									E('td', { 'style': 'text-align:right' }, lockBtn)
 								]);
 							}))
-						])
+						]))
 				]),
 
 				E('div', { 'class': 'nvr-card', 'style': 'margin-bottom:0' }, [
@@ -848,27 +1029,41 @@ return view.extend({
 							E('h3', { 'class': 'nvr-card-title' }, _('Temporary Web-UI Proxies')),
 							E('p', { 'class': 'nvr-card-sub' }, _('One-way Home LAN setup links (close when done)'))
 						]),
-						proxies.length > 0
-							? E('button', { 'class': 'nvr-btn nvr-btn-danger nvr-btn-sm', 'click': function() { callCloseProxy('ALL').then(function() { window.location.reload(); }); } }, _('Close All'))
-							: ''
+						closeAllBtn
 					]),
 					proxies.length === 0
 						? E('div', { 'class': 'nvr-empty', 'style': 'padding:16px' }, _('No setup proxies open.'))
-						: E('table', { 'class': 'nvr-table' }, [
+						: E('div', { 'class': 'nvr-table-wrap', 'tabindex': '0', 'role': 'region', 'aria-label': _('Temporary camera Web-UI proxies') }, E('table', { 'class': 'nvr-table' }, [
+							E('caption', { 'style': SR_ONLY_STYLE }, _('Open temporary camera Web-UI reverse proxies')),
+							E('thead', {}, E('tr', {}, [
+								E('th', { 'scope': 'col' }, _('Proxy Link')),
+								E('th', { 'scope': 'col' }, _('Target')),
+								E('th', { 'scope': 'col', 'style': 'text-align:right' }, _('Action'))
+							])),
 							E('tbody', {}, proxies.map(function(p) {
 								var isNginx = !!p.path;
 								var url = isNginx ? (window.location.origin + p.path) : ((p.dest_port === 443 ? 'https' : 'http') + '://' + host + ':' + p.ext_port + '/');
 								var lbl = isNginx ? (p.path + ' ↗') : (':' + p.ext_port + ' ↗');
+								var closeBtn = E('button', {
+									'type': 'button',
+									'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
+									'click': function() {
+										closeBtn.disabled = true;
+										callCloseProxy(p.section).then(function() {
+											window.location.reload();
+										}).catch(function(err) {
+											closeBtn.disabled = false;
+											ui.addNotification(null, E('p', {}, _('Close proxy error: ') + String((err && err.message) || err)), 'danger');
+										});
+									}
+								}, _('Close'));
 								return E('tr', {}, [
-									E('td', {}, E('a', { 'href': url, 'target': '_blank', 'style': 'color:var(--nvr-blue);font-weight:600;font-family:ui-monospace,monospace' }, lbl)),
+									E('td', {}, E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer', 'style': 'color:var(--nvr-blue);font-weight:600;font-family:ui-monospace,monospace' }, lbl)),
 									E('td', {}, E('span', { 'class': 'nvr-code' }, p.dest_ip + ':' + p.dest_port)),
-									E('td', { 'style': 'text-align:right' }, E('button', {
-										'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
-										'click': function() { callCloseProxy(p.section).then(function() { window.location.reload(); }); }
-									}, _('Close')))
+									E('td', { 'style': 'text-align:right' }, closeBtn)
 								]);
 							}))
-						])
+						]))
 				])
 			])
 		]);

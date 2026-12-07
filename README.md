@@ -33,13 +33,17 @@ Auto-refreshes every **3 seconds** (pauseable, zero page flicker):
   | :--- | :--- | :--- | :--- |
   | **WAN / Internet Port** | **Home LAN / Management** | DHCP Client (`CCTV-NVR.local`) + static fallback `192.168.199.1/24` | LuCI (`:80`/`:443` via Nginx), SSH, Samba4 (`\\<IP>\recordings`), MediaMTX (`rtsp://<IP>/cam1`) |
   | **LAN Ports 1–4** + **2.4 GHz Wi-Fi (`CCTV-CamNet`)** | **Isolated Camera LAN** (`br-camlan`) | Static `10.10.20.1/24`, DHCP `10.10.20.100–239` (**No Gateway**, **No DNS**, local `chrony` NTP `10.10.20.1`) | **100% Air-Gapped (`firewall4`):** Cameras cannot reach Home LAN, Internet, LuCI, SSH, or Samba4. |
-- **Nginx Reverse Proxy `/proxy/<mac>/`:** Click **`Web UI`** on any camera to open its configuration interface at `http(s)://<NVR-IP>/proxy/94-ba-06-f7-7d-21/` (with `http_sub_module` HTML/API/fetch/XHR rewriting and WebSocket forwarding) while keeping the camera 100% air-gapped with zero firewall holes.
+- **Nginx Reverse Proxy `/proxy/<mac>/`:** Click **`Web UI`** on any camera to open its configuration interface at `http(s)://<NVR-IP>/proxy/02-aa-bb-cc-dd-ee/` (with `http_sub_module` HTML/API/fetch/XHR rewriting and WebSocket forwarding) while keeping the camera 100% air-gapped with zero firewall holes.
 - **1-Click Camera Adoption:** Sub-second pure-`ucode` RTSP `DESCRIBE` prober (Basic + Digest auth), ONVIF WS-Discovery, Phone QR Sticker Scanner (`jsQR`), on-screen Wi-Fi QR (`uQR`), timed 10-minute single-IP cloud onboarding window, and full **Managed `cctv-sd` controller**.
 
 ### 4. Seamless Single Folder Storage (`Storage & Format` + `Recordings & Cleanup`)
 - **Native 6 Gbps eSATA + Port Multiplier (`CONFIG_SATA_PMP=y`)** + **Dual USB 3.0 UASP (`kmod-usb-storage-uas`)** with ASMedia USB-SATA auto-rescan & `-d sat` SMART monitoring.
 - **`mergerfs v2.42.0`** pools `/mnt/ssd` (Hot Write Cache) + `/mnt/hdd` (Sleeping Archive via `hd-idle`) into a single unified **`/mnt/nvr`** folder for MediaMTX Playback and Samba4 (`\\<IP>\recordings`).
 - Automatic scheduled **SSD → HDD Mover** (`/usr/sbin/nvr-tier-mover.sh`) and **HDD Ring-Buffer Pruner** (`/usr/sbin/nvr-prune-hdd.sh`), plus **internal NAND flash protection** (automatically pauses recording if no external drive is mounted).
+
+### 5. Local DVR Event Capture & Fleet Firmware Updates (`Recordings & Cleanup` + `Firmware & Updates`)
+- **OpenWrt-Native Event Collector (`cctv-nvr-eventd`):** Accepts HMAC-SHA256 / Bearer-authenticated HTTP webhooks at `/api/events/ingest` (proxied via Nginx to `127.0.0.1:9995`), saves optional JPEG snapshots and daily JSONL indexes (`<storage>/events/YYYY-MM-DD.jsonl`), triggers MediaMTX event-recording via `PATCH /v3/config/paths/patch/<cam>`, overlays events onto the 24-hour timeline (`list_events` / `get_timeline`), and optionally forwards events to `fuss-nvr-link` for Fuss-Cam Cloud live notifications.
+- **Fleet Firmware & Updates (`/usr/libexec/cctv-nvr-ota-worker`):** Batch-checks and updates managed `cctv-sd` / OpenIPC / AX513 cameras across the air-gapped Camera LAN with SHA-256 verification and single-stream-per-camera recording deduplication.
 
 ---
 

@@ -11,6 +11,7 @@ var callServiceAction = rpc.declare({ object: 'luci.cctv_nvr', method: 'service_
 var callGetLogs = rpc.declare({ object: 'luci.cctv_nvr', method: 'get_logs', expect: {} });
 var callGetYaml = rpc.declare({ object: 'luci.cctv_nvr', method: 'get_yaml', expect: {} });
 var callSaveYaml = rpc.declare({ object: 'luci.cctv_nvr', method: 'save_custom_yaml', params: ['content', 'enable'], expect: {} });
+var SR_ONLY_STYLE = 'position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0';
 
 function fmtRateBytes(bps) {
 	if (!bps || bps < 1) return '0 KB/s';
@@ -48,26 +49,47 @@ function fmtRetention(availBytes, writeBps) {
 
 function renderSparkline(samples) {
 	var maxVal = 65536; // 64 KB/s floor so tiny writes stay visible proportionally
-	samples.forEach(function(v) { if (v > maxVal) maxVal = v; });
+	var peak = 0;
+	samples.forEach(function(v) {
+		if (v > maxVal) maxVal = v;
+		if (v > peak) peak = v;
+	});
+	var latest = samples.length > 0 ? samples[samples.length - 1] : 0;
 	var bars = [];
 	var pad = Math.max(0, 20 - samples.length);
 	for (var i = 0; i < pad; i++) {
-		bars.push(E('div', { 'class': 'nvr-spark-bar idle', 'style': 'height:2px' }));
+		bars.push(E('div', { 'class': 'nvr-spark-bar idle', 'style': 'height:2px', 'aria-hidden': 'true' }));
 	}
 	samples.forEach(function(v) {
 		var pct = v > 0 ? Math.max(10, Math.min(100, Math.round((v / maxVal) * 100))) : 0;
 		bars.push(E('div', {
 			'class': 'nvr-spark-bar' + (v <= 0 ? ' idle' : ''),
 			'style': 'height:' + (pct > 0 ? (pct + '%') : '2px'),
-			'title': fmtRateBytes(v)
+			'title': fmtRateBytes(v),
+			'aria-hidden': 'true'
 		}));
 	});
-	return E('div', { 'class': 'nvr-spark' }, bars);
+	return E('div', {
+		'class': 'nvr-spark',
+		'role': 'img',
+		'aria-label': _('Disk write throughput sparkline: latest ') + fmtRateBytes(latest) + _(', peak ') + fmtRateBytes(peak)
+	}, bars);
+}
+
+function updateBarFill(barWrap, pct) {
+	var p = Math.max(0, Math.min(100, Number(pct || 0)));
+	var color = p >= 85 ? '#ff3b30' : (p >= 70 ? '#ff9500' : '#34c759');
+	var fill = barWrap && barWrap.firstChild;
+	if (fill) {
+		fill.style.width = p + '%';
+		fill.style.background = color;
+	}
 }
 
 return view.extend({
 	_pollTimer: null,
 	_livePaused: false,
+	_onBeforeUnload: null,
 
 	load: function() {
 		apple.injectCss();
@@ -78,6 +100,10 @@ return view.extend({
 		if (this._pollTimer) {
 			clearInterval(this._pollTimer);
 			this._pollTimer = null;
+		}
+		if (this._onBeforeUnload) {
+			window.removeEventListener('beforeunload', this._onBeforeUnload);
+			this._onBeforeUnload = null;
 		}
 	},
 
@@ -92,38 +118,48 @@ return view.extend({
 			if (ok) setTimeout(function() { window.location.reload(); }, 900);
 		}).catch(function(err) {
 			ui.hideModal();
-			ui.addNotification(null, E('p', {}, _('Error: ') + err.message), 'danger');
+			ui.addNotification(null, E('p', {}, _('Error: ') + String((err && err.message) || err)), 'danger');
 		});
 	},
 
 	showYamlEditorModal: function() {
 		return callGetYaml().then(function(res) {
 			var ta = E('textarea', {
+				'aria-label': _('Custom MediaMTX YAML configuration'),
 				'style': 'width:100%;height:340px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:10px;border-radius:10px;border:1px solid #d2d2d7'
 			}, (res && res.content) || '');
 			var chk = E('input', { 'type': 'checkbox', 'checked': (res && res.custom_enabled) ? 'checked' : null });
+			var saveBtn = E('button', {
+				'type': 'button',
+				'class': 'nvr-btn nvr-btn-primary',
+				'click': function() {
+					saveBtn.disabled = true;
+					callSaveYaml(ta.value, !!chk.checked).then(function(r) {
+						ui.hideModal();
+						var ok = (r && r.code === 0);
+						ui.addNotification(null, E('p', {}, (r && r.output) || 'Saved.'), ok ? 'info' : 'danger');
+						if (ok) setTimeout(function() { window.location.reload(); }, 900);
+					}).catch(function(err) {
+						saveBtn.disabled = false;
+						ui.hideModal();
+						ui.addNotification(null, E('p', {}, _('Failed to save YAML: ') + String((err && err.message) || err)), 'danger');
+					});
+				}
+			}, _('Save & Restart MediaMTX'));
 			ui.showModal(_('Advanced MediaMTX YAML'), [
-				E('p', { 'style': 'font-size:13px;color:#6e6e73;margin-top:0' },
+				E('p', { 'style': 'font-size:13px;color:var(--nvr-muted);margin-top:0' },
 					_('When enabled, /etc/mediamtx/mediamtx.custom.yml overrides auto-generated camera & storage settings.')),
 				E('label', { 'style': 'display:flex;align-items:center;gap:8px;margin-bottom:10px;font-weight:600;font-size:13px' }, [
 					chk, _('Enable Custom Raw YAML Override')
 				]),
 				ta,
 				E('div', { 'class': 'right', 'style': 'margin-top:12px;display:flex;justify-content:flex-end;gap:8px' }, [
-					E('button', { 'class': 'nvr-btn', 'click': ui.hideModal }, _('Cancel')),
-					E('button', {
-						'class': 'nvr-btn nvr-btn-primary',
-						'click': function() {
-							callSaveYaml(ta.value, !!chk.checked).then(function(r) {
-								ui.hideModal();
-								var ok = (r && r.code === 0);
-								ui.addNotification(null, E('p', {}, (r && r.output) || 'Saved.'), ok ? 'info' : 'danger');
-								if (ok) setTimeout(function() { window.location.reload(); }, 900);
-							});
-						}
-					}, _('Save & Restart MediaMTX'))
+					E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': ui.hideModal }, _('Cancel')),
+					saveBtn
 				])
 			]);
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', {}, _('Failed to load YAML: ') + String((err && err.message) || err)), 'danger');
 		});
 	},
 
@@ -140,24 +176,112 @@ return view.extend({
 		var writeHistory = [];
 		var smoothWriteBps = 0;
 
-		var heroStatusSlot = E('span', {});
-		var heroStartStopSlot = E('span', {});
-		var kpiHost = E('div', { 'class': 'nvr-kpi-grid-6' });
+		// Persistent hero status & Start/Stop controls (patched in-place, never wiped on 3s ticks)
+		var heroStatusText = E('span', {}, 'Stopped');
+		var heroStatusPill = E('span', { 'class': 'nvr-pill nvr-pill-red' }, [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), heroStatusText]);
+		var isServiceRunning = false;
+		var heroStartStopBtn = E('button', {
+			'type': 'button',
+			'class': 'nvr-btn nvr-btn-green',
+			'click': function() {
+				if (isServiceRunning) self.handleAction('stop', 'Stop MediaMTX');
+				else self.handleAction('start', 'Start Pool & MediaMTX');
+			}
+		}, _('Start'));
+
+		// Persistent 6-card KPI DOM elements (patched in-place on 3s ticks)
+		var kpi1Val = E('div', { 'class': 'nvr-kpi-value' }, '0 / 0 Online');
+		var kpi1RecPill = E('span', { 'class': 'nvr-pill nvr-pill-gray' }, _('0 Recording'));
+		var kpi1ViewPill = E('span', { 'class': 'nvr-pill nvr-pill-gray' }, '0 Viewers');
+		var kpi1Meta = E('div', { 'class': 'nvr-kpi-meta' }, '');
+
+		var kpi2Val = E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' }, _('Sampling...'));
+		var kpi2SparkHost = E('div', {}, renderSparkline(writeHistory));
+		var kpi2SsdMeta = E('div', {}, '');
+		var kpi2HddMeta = E('div', {}, '');
+
+		var kpi3Val = E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' }, _('Sampling...'));
+		var kpi3InMeta = E('div', {}, '');
+		var kpi3OutMeta = E('div', {}, '');
+		var kpi3IpMeta = E('div', {}, '');
+
+		var kpi4Val = E('div', { 'class': 'nvr-kpi-value' }, _('Not Mounted'));
+		var kpi4Bar = apple.makeBar(0);
+		var kpi4MetaLine1 = E('div', {}, '');
+		var kpi4MetaLine2 = E('div', {}, '');
+
+		var kpi5Val = E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' }, '');
+		var kpi5Bar = apple.makeBar(0);
+		var kpi5MetaLine1 = E('div', {}, '');
+		var kpi5MetaLine2 = E('div', {}, '');
+
+		var kpi6Val = E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' }, '');
+		var kpi6Bar = apple.makeBar(0);
+		var kpi6MetaLine1 = E('div', {}, '');
+		var kpi6MetaLine2 = E('div', {}, '');
+
+		var kpiHost = E('div', { 'class': 'nvr-kpi-grid-6' }, [
+			E('div', { 'class': 'nvr-kpi' }, [
+				E('div', { 'class': 'nvr-kpi-label' }, _('Cameras & Recording')),
+				kpi1Val,
+				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;margin:4px 0' }, [kpi1RecPill, kpi1ViewPill]),
+				kpi1Meta
+			]),
+			E('div', { 'class': 'nvr-kpi' }, [
+				E('div', { 'class': 'nvr-kpi-label' }, _('Disk Write Speed (Live)')),
+				kpi2Val,
+				kpi2SparkHost,
+				E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [kpi2SsdMeta, kpi2HddMeta])
+			]),
+			E('div', { 'class': 'nvr-kpi' }, [
+				E('div', { 'class': 'nvr-kpi-label' }, _('Live Video Bitrate')),
+				kpi3Val,
+				E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [kpi3InMeta, kpi3OutMeta, kpi3IpMeta])
+			]),
+			E('div', { 'class': 'nvr-kpi' }, [
+				E('div', { 'class': 'nvr-kpi-label' }, _('Seamless Storage Pool')),
+				kpi4Val,
+				kpi4Bar,
+				E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [kpi4MetaLine1, kpi4MetaLine2])
+			]),
+			E('div', { 'class': 'nvr-kpi' }, [
+				E('div', { 'class': 'nvr-kpi-label' }, _('Router CPU & Thermals')),
+				kpi5Val,
+				kpi5Bar,
+				E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [kpi5MetaLine1, kpi5MetaLine2])
+			]),
+			E('div', { 'class': 'nvr-kpi' }, [
+				E('div', { 'class': 'nvr-kpi-label' }, _('Memory & Services')),
+				kpi6Val,
+				kpi6Bar,
+				E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [kpi6MetaLine1, kpi6MetaLine2])
+			])
+		]);
+
 		var streamHost = E('div', {});
-		var logPre = E('pre', { 'class': 'nvr-console' }, (data[1] && data[1].logs) || '');
+		var prevStreamSig = null;
+		var streamRowRefs = {};
+		var logPre = E('pre', {
+			'class': 'nvr-console',
+			'tabindex': '0',
+			'role': 'region',
+			'aria-label': _('System and storage activity logs')
+		}, (data[1] && data[1].logs) || '');
 
 		var liveToggleBtn = E('button', {
 			'type': 'button',
 			'class': 'nvr-pill nvr-pill-green',
 			'style': 'cursor:pointer;border:none',
+			'aria-pressed': 'false',
 			'click': function() {
 				self._livePaused = !self._livePaused;
+				liveToggleBtn.setAttribute('aria-pressed', self._livePaused ? 'true' : 'false');
 				dom.content(liveToggleBtn, self._livePaused
-					? [E('span', { 'class': 'nvr-dot' }), _('Paused')]
-					: [E('span', { 'class': 'nvr-dot' }), _('Live · 3s')]);
+					? [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), _('Paused')]
+					: [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), _('Live · 3s')]);
 				liveToggleBtn.className = self._livePaused ? 'nvr-pill nvr-pill-gray' : 'nvr-pill nvr-pill-green';
 			}
-		}, [E('span', { 'class': 'nvr-dot' }), _('Live · 3s')]);
+		}, [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), _('Live · 3s')]);
 
 		function computeRates(st) {
 			var tel = st.telemetry || {};
@@ -266,16 +390,14 @@ return view.extend({
 				? Math.round(((sys.mem_total_kb - sys.mem_avail_kb) / sys.mem_total_kb) * 100) : 0;
 			var load1m = String(sys.loadavg || '0').split(/\s+/)[0] || '0.00';
 
-			// Update Hero status & Start/Stop button
-			dom.content(heroStatusSlot, st.running
-				? E('span', { 'class': 'nvr-pill nvr-pill-green' }, [E('span', { 'class': 'nvr-dot' }), 'Running · ' + Math.round((st.rss_kb || 0) / 1024) + ' MB'])
-				: E('span', { 'class': 'nvr-pill nvr-pill-red' }, [E('span', { 'class': 'nvr-dot' }), 'Stopped']));
+			// Update Hero status & Start/Stop button in-place
+			isServiceRunning = !!st.running;
+			heroStatusPill.className = isServiceRunning ? 'nvr-pill nvr-pill-green' : 'nvr-pill nvr-pill-red';
+			heroStatusText.textContent = isServiceRunning ? ('Running · ' + Math.round((st.rss_kb || 0) / 1024) + ' MB') : 'Stopped';
+			heroStartStopBtn.className = isServiceRunning ? 'nvr-btn nvr-btn-danger' : 'nvr-btn nvr-btn-green';
+			heroStartStopBtn.textContent = isServiceRunning ? _('Stop') : _('Start');
 
-			dom.content(heroStartStopSlot, st.running
-				? E('button', { 'class': 'nvr-btn nvr-btn-danger', 'click': function() { self.handleAction('stop', 'Stop MediaMTX'); } }, _('Stop'))
-				: E('button', { 'class': 'nvr-btn nvr-btn-green', 'click': function() { self.handleAction('start', 'Start Pool & MediaMTX'); } }, _('Start')));
-
-			// 6-Card Live Telemetry KPI Grid
+			// 6-Card Live Telemetry KPI Grid (patched in-place)
 			var ssdDiskMeta = disks.ssd
 				? ('SSD (' + disks.ssd.device + '): W ' + fmtRateBytes(rates.ssdWriteBps) + ' · R ' + fmtRateBytes(rates.ssdReadBps))
 				: (ssd.mounted ? 'SSD Mounted' : 'SSD Not Mounted');
@@ -294,86 +416,122 @@ return view.extend({
 			Object.keys(rates.pathRxBps).forEach(function(k) { sumPathBps += rates.pathRxBps[k]; });
 			var displayInBps = Math.max(camInBps, sumPathBps);
 
-			dom.content(kpiHost, [
-				// 1. Cameras Online & Recording
-				E('div', { 'class': 'nvr-kpi' }, [
-					E('div', { 'class': 'nvr-kpi-label' }, _('Cameras & Recording')),
-					E('div', { 'class': 'nvr-kpi-value' }, onlineCams + ' / ' + totalCams + ' Online'),
-					E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;margin:4px 0' }, [
-						recCams > 0
-							? E('span', { 'class': 'nvr-pill nvr-pill-red' }, [E('span', { 'class': 'nvr-dot' }), recCams + ' Recording'])
-							: E('span', { 'class': 'nvr-pill nvr-pill-gray' }, _('0 Recording')),
-						E('span', { 'class': totalViewers > 0 ? 'nvr-pill nvr-pill-blue' : 'nvr-pill nvr-pill-gray' },
-							totalViewers + (totalViewers === 1 ? ' Viewer' : ' Viewers'))
-					]),
-					E('div', { 'class': 'nvr-kpi-meta' }, paths.length + ' streams · RTSP :' + ports.rtsp + ' · WebRTC :' + ports.webrtc)
-				]),
+			// 1. Cameras Online & Recording
+			kpi1Val.textContent = onlineCams + ' / ' + totalCams + ' Online';
+			if (recCams > 0) {
+				kpi1RecPill.className = 'nvr-pill nvr-pill-red';
+				dom.content(kpi1RecPill, [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), recCams + ' Recording']);
+			} else {
+				kpi1RecPill.className = 'nvr-pill nvr-pill-gray';
+				kpi1RecPill.textContent = _('0 Recording');
+			}
+			kpi1ViewPill.className = totalViewers > 0 ? 'nvr-pill nvr-pill-blue' : 'nvr-pill nvr-pill-gray';
+			kpi1ViewPill.textContent = totalViewers + (totalViewers === 1 ? ' Viewer' : ' Viewers');
+			kpi1Meta.textContent = paths.length + ' streams · RTSP :' + ports.rtsp + ' · WebRTC :' + ports.webrtc;
 
-				// 2. Live Disk Write / Read Speed (Non-Waking /proc/diskstats!)
-				E('div', { 'class': 'nvr-kpi' }, [
-					E('div', { 'class': 'nvr-kpi-label' }, _('Disk Write Speed (Live)')),
-					E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' },
-						rates.hasSample ? (fmtRateBytes(rates.totalWriteBps) + ' W') : _('Sampling...')),
-					renderSparkline(writeHistory),
-					E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [
-						E('div', {}, ssdDiskMeta),
-						E('div', {}, hddDiskMeta)
-					])
-				]),
+			// 2. Live Disk Write / Read Speed
+			kpi2Val.textContent = rates.hasSample ? (fmtRateBytes(rates.totalWriteBps) + ' W') : _('Sampling...');
+			dom.content(kpi2SparkHost, renderSparkline(writeHistory));
+			kpi2SsdMeta.textContent = ssdDiskMeta;
+			kpi2HddMeta.textContent = hddDiskMeta;
 
-				// 3. Live Video Bitrate (CamLAN Ingest -> Home LAN Outbound)
-				E('div', { 'class': 'nvr-kpi' }, [
-					E('div', { 'class': 'nvr-kpi-label' }, _('Live Video Bitrate')),
-					E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' },
-						rates.hasSample ? (fmtMbps(displayInBps) + ' In') : _('Sampling...')),
-					E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [
-						E('div', {}, 'CamLAN Ingest: ' + (rates.hasSample ? fmtMbps(displayInBps) : '—')),
-						E('div', {}, 'Home LAN Out: ' + (rates.hasSample ? fmtMbps(homeOutBps) : '—')),
-						E('div', {}, 'Home IP: ' + ((net.home_lan_ips || []).filter(function(x) { return x.indexOf('192.168.199.') !== 0; }).join(', ') || (net.home_lan_ips || []).join(', ') || '192.168.199.1'))
-					])
-				]),
+			// 3. Live Video Bitrate
+			kpi3Val.textContent = rates.hasSample ? (fmtMbps(displayInBps) + ' In') : _('Sampling...');
+			kpi3InMeta.textContent = 'CamLAN Ingest: ' + (rates.hasSample ? fmtMbps(displayInBps) : '—');
+			kpi3OutMeta.textContent = 'Home LAN Out: ' + (rates.hasSample ? fmtMbps(homeOutBps) : '—');
+			kpi3IpMeta.textContent = 'Home IP: ' + ((net.home_lan_ips || []).filter(function(x) { return x.indexOf('192.168.199.') !== 0; }).join(', ') || (net.home_lan_ips || []).join(', ') || '192.168.199.1');
 
-				// 4. Seamless Storage Pool & Retention Estimate
-				E('div', { 'class': 'nvr-kpi' }, [
-					E('div', { 'class': 'nvr-kpi-label' }, _('Seamless Storage Pool')),
-					E('div', { 'class': 'nvr-kpi-value' }, pool.mounted ? (pool.used_pct + '% Used') : _('Not Mounted')),
-					pool.mounted ? apple.makeBar(pool.used_pct) : '',
-					E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, pool.mounted
-						? [
-							E('div', {}, apple.fmtBytes((pool.avail_kb || 0) * 1024) + ' Free of ' + apple.fmtBytes((pool.total_kb || 0) * 1024)),
-							E('div', {}, 'SSD ' + (ssd.mounted ? (ssd.used_pct + '%') : 'Off') + ' · HDD ' + (hdd.mounted ? (hdd.used_pct + '%') : 'Off') + (retEst ? (' · ' + retEst) : ''))
-						]
-						: _('Attach SSD / HDD in "Storage & Format" to enable recording.'))
-				]),
+			// 4. Seamless Storage Pool & Retention Estimate
+			kpi4Val.textContent = pool.mounted ? (pool.used_pct + '% Used') : _('Not Mounted');
+			kpi4Bar.style.display = pool.mounted ? '' : 'none';
+			if (pool.mounted) {
+				updateBarFill(kpi4Bar, pool.used_pct);
+				kpi4MetaLine1.textContent = apple.fmtBytes((pool.avail_kb || 0) * 1024) + ' Free of ' + apple.fmtBytes((pool.total_kb || 0) * 1024);
+				kpi4MetaLine2.textContent = 'SSD ' + (ssd.mounted ? (ssd.used_pct + '%') : 'Off') + ' · HDD ' + (hdd.mounted ? (hdd.used_pct + '%') : 'Off') + (retEst ? (' · ' + retEst) : '');
+			} else {
+				kpi4MetaLine1.textContent = _('Attach SSD / HDD in "Storage & Format" to enable recording.');
+				kpi4MetaLine2.textContent = '';
+			}
 
-				// 5. Router CPU & Thermal
-				E('div', { 'class': 'nvr-kpi' }, [
-					E('div', { 'class': 'nvr-kpi-label' }, _('Router CPU & Thermals')),
-					E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' },
-						(rates.cpuPct !== null) ? (rates.cpuPct + '% CPU') : ('Load ' + load1m)),
-					apple.makeBar(rates.cpuPct !== null ? rates.cpuPct : Math.min(100, Math.round(parseFloat(load1m) * 50))),
-					E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [
-						E('div', {}, 'Load: ' + load1m + (cpu.temp_c ? (' · SoC ' + Math.round(cpu.temp_c) + '°C') : '')),
-						E('div', {}, 'Uptime: ' + fmtUptime(sys.uptime_s))
-					])
-				]),
+			// 5. Router CPU & Thermal
+			kpi5Val.textContent = (rates.cpuPct !== null) ? (rates.cpuPct + '% CPU') : ('Load ' + load1m);
+			updateBarFill(kpi5Bar, rates.cpuPct !== null ? rates.cpuPct : Math.min(100, Math.round(parseFloat(load1m) * 50)));
+			kpi5MetaLine1.textContent = 'Load: ' + load1m + (cpu.temp_c ? (' · SoC ' + Math.round(cpu.temp_c) + '°C') : '');
+			kpi5MetaLine2.textContent = 'Uptime: ' + fmtUptime(sys.uptime_s);
 
-				// 6. Memory & Services
-				E('div', { 'class': 'nvr-kpi' }, [
-					E('div', { 'class': 'nvr-kpi-label' }, _('Memory & Services')),
-					E('div', { 'class': 'nvr-kpi-value', 'style': 'font-variant-numeric:tabular-nums' },
-						Math.round((sys.mem_avail_kb || 0) / 1024) + ' MB Free'),
-					apple.makeBar(memUsedPct),
-					E('div', { 'class': 'nvr-kpi-meta', 'style': 'margin-top:4px' }, [
-						E('div', {}, 'RAM ' + memUsedPct + '% of ' + Math.round((sys.mem_total_kb || 0) / 1024) + ' MB'),
-						E('div', {}, 'MediaMTX ' + Math.round((st.rss_kb || 0) / 1024) + ' MB · Nginx ' + Math.max(1, Math.round((st.nginx_rss_kb || 0) / 1024)) + ' MB')
-					])
-				])
-			]);
+			// 6. Memory & Services
+			kpi6Val.textContent = Math.round((sys.mem_avail_kb || 0) / 1024) + ' MB Free';
+			updateBarFill(kpi6Bar, memUsedPct);
+			kpi6MetaLine1.textContent = 'RAM ' + memUsedPct + '% of ' + Math.round((sys.mem_total_kb || 0) / 1024) + ' MB';
+			kpi6MetaLine2.textContent = 'MediaMTX ' + Math.round((st.rss_kb || 0) / 1024) + ' MB · Nginx ' + Math.max(1, Math.round((st.nginx_rss_kb || 0) / 1024)) + ' MB';
 
-			// Grouped Active Camera Streams Table (1 row per physical camera!)
+			// Grouped Active Camera Streams Table (1 row per physical camera; patch dynamic cells in-place!)
 			var webrtcBase = isHttps ? (window.location.origin + '/mtx-webrtc') : ('http://' + host + ':' + ports.webrtc);
 			var hlsBase = isHttps ? (window.location.origin + '/mtx-hls') : ('http://' + host + ':' + ports.hls);
+
+			function patchStreamRow(ref, g) {
+				var p = g.main;
+				var sub = g.sub;
+				if (p.ready) {
+					ref.statusPill.className = 'nvr-pill nvr-pill-green';
+					ref.statusText.textContent = 'Online' + ((p.tracks && p.tracks.length) ? ' · ' + p.tracks.join(', ') : '');
+				} else {
+					ref.statusPill.className = 'nvr-pill nvr-pill-orange';
+					ref.statusText.textContent = 'Connecting';
+				}
+				if (ref.subStatusEl && sub) {
+					ref.subStatusEl.textContent = 'Sub (' + sub.name + '): ' + (sub.ready ? ('Online' + ((sub.tracks && sub.tracks.length) ? ' · ' + sub.tracks.join(', ') : '')) : 'Connecting');
+				}
+
+				var recMain = !!p.record;
+				var recSub = !!(sub && sub.record);
+				var isRec = (recMain || recSub);
+				var recLbl = (recMain && recSub) ? 'REC (HD+SD)' : (recMain ? (sub ? 'REC (HD)' : 'REC') : 'REC (SD)');
+				if (isRec) {
+					ref.recPill.className = 'nvr-pill nvr-pill-red';
+					ref.recDot.style.display = '';
+					ref.recText.textContent = recLbl;
+				} else {
+					ref.recPill.className = 'nvr-pill nvr-pill-gray';
+					ref.recDot.style.display = 'none';
+					ref.recText.textContent = 'Off';
+				}
+
+				var rxTotal = (p.bytesReceived || 0) + (sub ? (sub.bytesReceived || 0) : 0);
+				var txTotal = (p.bytesSent || 0) + (sub ? (sub.bytesSent || 0) : 0);
+				var liveCamBps = (rates.pathRxBps[p.name] || 0) + (sub ? (rates.pathRxBps[sub.name] || 0) : 0);
+				ref.trafficMain.textContent = rates.hasSample
+					? (fmtMbps(liveCamBps) + ' (' + fmtRateBytes(liveCamBps) + ')')
+					: (apple.fmtBytes(rxTotal) + ' / ' + apple.fmtBytes(txTotal));
+				ref.trafficSub.textContent = 'RX ' + apple.fmtBytes(rxTotal) + ' · TX ' + apple.fmtBytes(txTotal);
+			}
+
+			var streamSig = groupedCams.map(function(g) {
+				var mg = g.main.managed_info || (g.sub && g.sub.managed_info) || null;
+				return g.main.name + ':' + (g.sub ? g.sub.name : '') + ':' + (mg ? (mg.section + ':' + (mg.webui_locked ? '1' : '0')) : '');
+			}).join('|') + '|' + ports.rtsp + '|' + ports.webrtc + '|' + ports.hls;
+
+			if (streamSig === prevStreamSig && groupedCams.length > 0) {
+				groupedCams.forEach(function(g) {
+					var ref = streamRowRefs[g.main.name];
+					if (ref) patchStreamRow(ref, g);
+				});
+				return;
+			}
+
+			// Avoid destroying focus while user interacts with controls inside streamHost
+			if (prevStreamSig !== null && document.activeElement && streamHost.contains(document.activeElement)) {
+				groupedCams.forEach(function(g) {
+					var ref = streamRowRefs[g.main.name];
+					if (ref) patchStreamRow(ref, g);
+				});
+				return;
+			}
+
+			var prevWrap = streamHost.querySelector('.nvr-table-wrap');
+			var savedScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+			prevStreamSig = streamSig;
+			streamRowRefs = {};
 
 			if (groupedCams.length === 0) {
 				dom.content(streamHost, E('div', { 'class': 'nvr-empty' }, [
@@ -381,14 +539,20 @@ return view.extend({
 					_('Open "Camera Network & Setup" to discover isolated cameras with 1-Click Adopt, or add RTSP URLs manually in "Cameras & Settings".')
 				]));
 			} else {
-				dom.content(streamHost, E('div', { 'class': 'nvr-table-wrap' }, E('table', { 'class': 'nvr-table' }, [
+				var newWrap = E('div', {
+					'class': 'nvr-table-wrap',
+					'tabindex': '0',
+					'role': 'region',
+					'aria-label': _('Active Camera Streams')
+				}, E('table', { 'class': 'nvr-table' }, [
+					E('caption', { 'style': SR_ONLY_STYLE }, _('Active camera streams and Home LAN RTSP proxies')),
 					E('thead', {}, E('tr', {}, [
-						E('th', {}, _('Camera')),
-						E('th', {}, _('Status')),
-						E('th', {}, _('Home LAN RTSP Proxy (Click to Copy)')),
-						E('th', {}, _('Recording')),
-						E('th', {}, _('Live Bitrate & Traffic')),
-						E('th', {}, _('View & Control'))
+						E('th', { 'scope': 'col' }, _('Camera')),
+						E('th', { 'scope': 'col' }, _('Status')),
+						E('th', { 'scope': 'col' }, _('Home LAN RTSP Proxy (Click to Copy)')),
+						E('th', { 'scope': 'col' }, _('Recording')),
+						E('th', { 'scope': 'col' }, _('Live Bitrate & Traffic')),
+						E('th', { 'scope': 'col' }, _('View & Control'))
 					])),
 					E('tbody', {}, groupedCams.map(function(g) {
 						var p = g.main;
@@ -412,14 +576,13 @@ return view.extend({
 									mg.webui_locked ? _('Managed · WebUI Locked') : _('Managed (cctv-sd)'))));
 						}
 
-						var statusCell = [
-							p.ready
-								? E('span', { 'class': 'nvr-pill nvr-pill-green' }, [E('span', { 'class': 'nvr-dot' }), 'Online' + ((p.tracks && p.tracks.length) ? ' · ' + p.tracks.join(', ') : '')])
-								: E('span', { 'class': 'nvr-pill nvr-pill-orange' }, [E('span', { 'class': 'nvr-dot' }), 'Connecting'])
-						];
+						var statusText = E('span', {}, '');
+						var statusPill = E('span', { 'class': 'nvr-pill nvr-pill-orange' }, [E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' }), statusText]);
+						var statusCell = [statusPill];
+						var subStatusEl = null;
 						if (sub) {
-							statusCell.push(E('div', { 'style': 'margin-top:4px;font-size:11.5px;color:var(--nvr-muted)' },
-								'Sub (' + sub.name + '): ' + (sub.ready ? ('Online' + ((sub.tracks && sub.tracks.length) ? ' · ' + sub.tracks.join(', ') : '')) : 'Connecting')));
+							subStatusEl = E('div', { 'style': 'margin-top:4px;font-size:11.5px;color:var(--nvr-muted)' }, '');
+							statusCell.push(subStatusEl);
 						}
 
 						var rtspCell = [
@@ -435,27 +598,31 @@ return view.extend({
 							]));
 						}
 
-						var recMain = !!p.record;
-						var recSub = !!(sub && sub.record);
-						var isRec = (recMain || recSub);
-						var recLbl = (recMain && recSub) ? 'REC (HD+SD)' : (recMain ? (sub ? 'REC (HD)' : 'REC') : 'REC (SD)');
+						var recDot = E('span', { 'class': 'nvr-dot', 'aria-hidden': 'true' });
+						var recText = E('span', {}, 'Off');
+						var recPill = E('span', { 'class': 'nvr-pill nvr-pill-gray' }, [recDot, recText]);
 
-						var rxTotal = (p.bytesReceived || 0) + (sub ? (sub.bytesReceived || 0) : 0);
-						var txTotal = (p.bytesSent || 0) + (sub ? (sub.bytesSent || 0) : 0);
-						var liveCamBps = (rates.pathRxBps[p.name] || 0) + (sub ? (rates.pathRxBps[sub.name] || 0) : 0);
+						var trafficMain = E('div', { 'style': 'font-weight:600;color:var(--nvr-blue)' }, '');
+						var trafficSub = E('div', { 'style': 'font-size:11.5px;color:var(--nvr-muted);margin-top:3px' }, '');
 
-						var trafficCell = [
-							E('div', { 'style': 'font-weight:600;color:var(--nvr-blue)' },
-								rates.hasSample ? (fmtMbps(liveCamBps) + ' (' + fmtRateBytes(liveCamBps) + ')') : apple.fmtBytes(rxTotal) + ' / ' + apple.fmtBytes(txTotal)),
-							E('div', { 'style': 'font-size:11.5px;color:var(--nvr-muted);margin-top:3px' },
-								'RX ' + apple.fmtBytes(rxTotal) + ' · TX ' + apple.fmtBytes(txTotal))
-						];
+						var rowRef = {
+							statusPill: statusPill,
+							statusText: statusText,
+							subStatusEl: subStatusEl,
+							recPill: recPill,
+							recDot: recDot,
+							recText: recText,
+							trafficMain: trafficMain,
+							trafficSub: trafficSub
+						};
+						streamRowRefs[p.name] = rowRef;
+						patchStreamRow(rowRef, g);
 
 						var actions = [
-							E('a', { 'class': 'nvr-btn nvr-btn-soft-blue nvr-btn-sm', 'href': webrtcMain, 'target': '_blank' }, sub ? 'WebRTC HD' : 'WebRTC')
+							E('a', { 'class': 'nvr-btn nvr-btn-soft-blue nvr-btn-sm', 'href': webrtcMain, 'target': '_blank', 'rel': 'noopener noreferrer' }, sub ? 'WebRTC HD' : 'WebRTC')
 						];
-						if (sub) actions.push(E('a', { 'class': 'nvr-btn nvr-btn-sm', 'href': webrtcSub, 'target': '_blank' }, 'SD'));
-						actions.push(E('a', { 'class': 'nvr-btn nvr-btn-sm', 'href': hlsMain, 'target': '_blank' }, 'HLS'));
+						if (sub) actions.push(E('a', { 'class': 'nvr-btn nvr-btn-sm', 'href': webrtcSub, 'target': '_blank', 'rel': 'noopener noreferrer' }, 'SD'));
+						actions.push(E('a', { 'class': 'nvr-btn nvr-btn-sm', 'href': hlsMain, 'target': '_blank', 'rel': 'noopener noreferrer' }, 'HLS'));
 						if (mg && mg.section) {
 							actions.unshift(E('button', {
 								'type': 'button',
@@ -468,14 +635,14 @@ return view.extend({
 							E('td', {}, nameCell),
 							E('td', {}, statusCell),
 							E('td', {}, rtspCell),
-							E('td', {}, isRec
-								? E('span', { 'class': 'nvr-pill nvr-pill-red' }, [E('span', { 'class': 'nvr-dot' }), recLbl])
-								: E('span', { 'class': 'nvr-pill nvr-pill-gray' }, 'Off')),
-							E('td', { 'style': 'font-variant-numeric:tabular-nums' }, trafficCell),
+							E('td', {}, recPill),
+							E('td', { 'style': 'font-variant-numeric:tabular-nums' }, [trafficMain, trafficSub]),
 							E('td', {}, E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px' }, actions))
 						]);
 					}))
-				])));
+				]));
+				dom.content(streamHost, newWrap);
+				if (savedScrollLeft > 0) newWrap.scrollLeft = savedScrollLeft;
 			}
 		}
 
@@ -495,22 +662,23 @@ return view.extend({
 				pollInFlight = false;
 			});
 		}, 3000);
-		window.addEventListener('beforeunload', function() { self.stopPolling(); });
+		self._onBeforeUnload = function() { self.stopPolling(); };
+		window.addEventListener('beforeunload', self._onBeforeUnload);
 
 		return E('div', { 'class': 'nvr-apple' }, [
 			E('div', { 'class': 'nvr-hero' }, [
 				E('div', {}, [
 					E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, [
 						E('h2', { 'class': 'nvr-hero-title' }, _('NVR Dashboard & Control')),
-						heroStatusSlot,
+						heroStatusPill,
 						liveToggleBtn
 					]),
 					E('p', { 'class': 'nvr-hero-sub' }, _('MediaMTX v1.21.4 · Live Disk/Bitrate Telemetry · Seamless Storage Pool (mergerfs) · Air-Gapped Camera LAN'))
 				]),
 				E('div', { 'class': 'nvr-hero-actions' }, [
-					E('button', { 'class': 'nvr-btn nvr-btn-primary', 'click': function() { self.handleAction('restart', 'Restart Pool & MediaMTX'); } }, _('Restart & Apply')),
-					heroStartStopSlot,
-					E('button', { 'class': 'nvr-btn', 'click': function() { self.showYamlEditorModal(); } }, _('Edit YAML'))
+					E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-primary', 'click': function() { self.handleAction('restart', 'Restart Pool & MediaMTX'); } }, _('Restart & Apply')),
+					heroStartStopBtn,
+					E('button', { 'type': 'button', 'class': 'nvr-btn', 'click': function() { self.showYamlEditorModal(); } }, _('Edit YAML'))
 				])
 			]),
 
@@ -523,8 +691,8 @@ return view.extend({
 						E('p', { 'class': 'nvr-card-sub' }, _('Grouped by physical camera (HD + SD sub-channel combined) · Pulled from Air-Gapped Camera LAN'))
 					]),
 					E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [
-						E('button', { 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.handleAction('run_tier', 'Move SSD -> HDD Now'); } }, _('Move SSD → HDD')),
-						E('button', { 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.handleAction('run_prune', 'Prune Oldest on HDD'); } }, _('Prune Oldest'))
+						E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.handleAction('run_tier', 'Move SSD -> HDD Now'); } }, _('Move SSD → HDD')),
+						E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.handleAction('run_prune', 'Prune Oldest on HDD'); } }, _('Prune Oldest'))
 					])
 				]),
 				streamHost
@@ -537,6 +705,7 @@ return view.extend({
 						E('p', { 'class': 'nvr-card-sub' }, _('MediaMTX, mergerfs tiering mover, hd-idle, and eSATA/USB kernel events'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'nvr-btn nvr-btn-sm',
 						'click': function() {
 							callGetLogs().then(function(r) {

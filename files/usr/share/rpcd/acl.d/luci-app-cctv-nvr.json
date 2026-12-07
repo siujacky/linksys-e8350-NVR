@@ -14,7 +14,11 @@
 					"probe_camera",
 					"cctv_sd_detect",
 					"cctv_sd_status",
-					"get_timeline"
+					"get_timeline",
+					"list_events",
+					"fw_list_library",
+					"fw_fleet_status",
+					"fw_job_status"
 				]
 			},
 			"uci": [
@@ -26,6 +30,14 @@
 			]
 		},
 		"write": {
+			"cgi-io": [
+				"upload"
+			],
+			"file": {
+				"/tmp/nvr_cam_fw.upload": [
+					"write"
+				]
+			},
 			"ubus": {
 				"luci.cctv_nvr": [
 					"service_action",
@@ -45,7 +57,14 @@
 					"cctv_sd_ptz",
 					"cctv_sd_set_config",
 					"cctv_sd_unadopt",
-					"cctv_sd_talk_token"
+					"cctv_sd_talk_token",
+					"fw_register_upload",
+					"fw_set_recommended",
+					"fw_delete_image",
+					"fw_start_update",
+					"fw_rollback_camera",
+					"add_thingino_camera",
+					"ingest_test_event"
 				]
 			},
 			"uci": [

@@ -1,0 +1,1099 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { cursor } from 'uci';
+import { open, readfile, writefile, stat, unlink, mkdir, rmdir, rename, chmod, readlink } from 'fs';
+import { md5, sha256_file } from 'digest';
+import * as socket from 'socket';
+
+const STATE_DIR = getenv('NVR_OTA_STATE_DIR') || '/tmp';
+const CAMERAS_JSON = getenv('NVR_OTA_CAMERAS_JSON') || '';
+const POLL_MS_RAW = int(getenv('NVR_OTA_POLL_MS') || '2000');
+const POLL_MS = (POLL_MS_RAW >= 100 && POLL_MS_RAW <= 10000) ? POLL_MS_RAW : 2000;
+const REBOOT_TIMEOUT_OVERRIDE = int(getenv('NVR_OTA_REBOOT_TIMEOUT_S') || '0');
+
+const LOCK_FILE = STATE_DIR + '/nvr_fw_job.lock';
+const LOCK_DIR  = STATE_DIR + '/nvr_fw_job.lock.d';
+const JOB_FILE  = STATE_DIR + '/nvr_fw_job.json';
+const LOG_FILE  = STATE_DIR + '/nvr_fw_job.log';
+
+const CHUNK_SIZE = 16384;
+const PROGRESS_STEP_BYTES = 131072;
+const SWANN_AB_MAX_BYTES = 3473408;
+const SWANN_LEGACY_MAX_BYTES = 2097152;
+const THINGINO_TMP_HEADROOM = 2097152;
+
+let job_state = null;
+
+function now_iso() {
+	let tm = gmtime();
+	return sprintf('%04d-%02d-%02d %02d:%02d:%02dZ',
+		tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec);
+}
+
+function log_line(tag, msg) {
+	let clean = replace(sprintf('%s', msg || ''), /[\r\n]+/g, ' ');
+	let line = sprintf('[%s] [%s] %s\n', now_iso(), tag || 'worker', clean);
+	let fh = open(LOG_FILE, 'a');
+	if (fh) {
+		fh.write(line);
+		fh.close();
+	}
+}
+
+function save_state() {
+	if (!job_state) return;
+	job_state.updated_at = time();
+	let tmp = JOB_FILE + '.tmp';
+	if (writefile(tmp, sprintf('%.2J\n', job_state))) {
+		chmod(tmp, 0644);
+		rename(tmp, JOB_FILE);
+	}
+}
+
+function valid_fw_id(id) {
+	return (type(id) == 'string' && match(id, /^[A-Za-z0-9_-]{1,48}$/) != null);
+}
+
+function valid_private_cam_ip(ip) {
+	if (type(ip) != 'string') return false;
+	let m = match(ip, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	if (!m) return false;
+	let a = int(m[1]);
+	let b = int(m[2]);
+	let c = int(m[3]);
+	let d = int(m[4]);
+	if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+	if (`${a}.${b}.${c}.${d}` != ip) return false;
+	if (a == 10) return !(b == 0 && c == 0 && d == 0) && !(b == 255 && c == 255 && d == 255);
+	if (a == 172 && b >= 16 && b <= 31) return !(b == 16 && c == 0 && d == 0) && !(b == 31 && c == 255 && d == 255);
+	if (a == 192 && b == 168) return !(c == 0 && d == 0) && !(c == 255 && d == 255);
+	return false;
+}
+
+function extract_ip_from_source(src) {
+	if (type(src) != 'string' || !src) return '';
+	let m = match(src, /:[/][/]([^/@]*@)?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)([:/?]|$)/);
+	return (m && valid_private_cam_ip(m[2])) ? m[2] : '';
+}
+
+function url_encode(s) {
+	let out = '';
+	let str = sprintf('%s', s || '');
+	for (let i = 0; i < length(str); i++) {
+		let ch = substr(str, i, 1);
+		if (match(ch, /^[A-Za-z0-9._~-]$/))
+			out += ch;
+		else
+			out += sprintf('%%%02X', ord(ch));
+	}
+	return out;
+}
+
+function form_encode_obj(obj) {
+	let parts = [];
+	for (let k, v in obj) {
+		if (v == null) continue;
+		push(parts, url_encode(k) + '=' + url_encode(sprintf('%s', v)));
+	}
+	return join('&', parts);
+}
+
+function rand_bytes(n) {
+	let f = open('/dev/urandom', 'r');
+	if (!f) {
+		let fb = '';
+		for (let i = 0; i < n; i++) fb += chr((time() + i * 37) % 256);
+		return fb;
+	}
+	let b = f.read(n);
+	f.close();
+	return b || '';
+}
+
+function dechunk_http(body) {
+	let out = '';
+	let pos = 0;
+	let total = length(body);
+	while (pos < total) {
+		let crlf = index(body, '\r\n', pos);
+		if (crlf < 0) break;
+		let sz_line = trim(split(substr(body, pos, crlf - pos), ';')[0] || '0');
+		let sz = hex(sz_line);
+		if (!sz || sz <= 0) break;
+		out += substr(body, crlf + 2, sz);
+		pos = crlf + 2 + sz + 2;
+	}
+	return length(out) > 0 ? out : body;
+}
+
+function send_all(s, data, timeout_ms) {
+	let total = length(data);
+	let off = 0;
+	let to = timeout_ms || 30000;
+	while (off < total) {
+		let ev = socket.poll(to, [s, socket.POLLOUT]);
+		if (!ev || length(ev) == 0 || !(ev[0][1] & socket.POLLOUT)) return false;
+		let chunk = (off == 0) ? data : substr(data, off);
+		let n = s.send(chunk);
+		if (n == null || n <= 0) return false;
+		off += n;
+	}
+	return true;
+}
+
+function read_http_response(s, timeout_s) {
+	let raw = '';
+	let deadline = time() + (timeout_s || 10);
+	let hdr_end = -1;
+	let content_len = -1;
+
+	while (time() <= deadline) {
+		let rem_ms = (deadline - time()) * 1000;
+		if (rem_ms < 200) rem_ms = 200;
+		if (rem_ms > 2000) rem_ms = 2000;
+		let ev = socket.poll(rem_ms, [s, socket.POLLIN]);
+		if (!ev || length(ev) == 0) continue;
+		let flags = ev[0][1];
+		if (flags & (socket.POLLERR | socket.POLLNVAL)) break;
+		if (flags & (socket.POLLIN | socket.POLLHUP)) {
+			let chunk = s.recv(8192);
+			if (!chunk || length(chunk) == 0) break;
+			raw += chunk;
+			if (hdr_end < 0) {
+				hdr_end = index(raw, '\r\n\r\n');
+				if (hdr_end >= 0) {
+					let h = substr(raw, 0, hdr_end);
+					let clm = match(h, /Content-Length:[[:space:]]*([0-9]+)/i);
+					if (clm) content_len = int(clm[1]);
+				}
+			}
+			if (hdr_end >= 0 && content_len >= 0) {
+				if (length(raw) >= hdr_end + 4 + content_len) break;
+			}
+			if (length(raw) > 262144) break;
+		}
+	}
+
+	let sep = index(raw, '\r\n\r\n');
+	if (sep < 0) return { status: 0, headers: raw, body: '', json: null };
+	let hdrs = substr(raw, 0, sep);
+	let resp_b = substr(raw, sep + 4);
+	let sm = match(hdrs, /^HTTP\/[0-9.]+[[:space:]]+([0-9]+)/);
+	let status = sm ? int(sm[1]) : 0;
+	if (match(lc(hdrs), /transfer-encoding:[[:space:]]*chunked/)) {
+		resp_b = dechunk_http(resp_b);
+	} else if (content_len >= 0 && length(resp_b) > content_len) {
+		resp_b = substr(resp_b, 0, content_len);
+	}
+	let parsed = null;
+	if (length(resp_b) > 1 && substr(trim(resp_b), 0, 1) == '{') {
+		try { parsed = json(resp_b); } catch (e) {}
+	}
+	return { status: status, headers: hdrs, body: resp_b, json: parsed };
+}
+
+function http_request_raw(method, host, port, path, content_type, body, headers_extra, timeout_s) {
+	if (!valid_private_cam_ip(host)) {
+		return { status: 0, headers: '', body: '', json: null, error: 'Blocked non-RFC1918 IP' };
+	}
+	let p = port || 80;
+	let s = socket.create(socket.AF_INET, socket.SOCK_STREAM);
+	if (!s) return { status: 0, headers: '', body: '', json: null, error: 'socket.create failed' };
+	let to = timeout_s || 4;
+	if (to < 1) to = 1;
+	s.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, to);
+	s.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, to);
+	if (!s.connect(host, p)) {
+		s.close();
+		return { status: 0, headers: '', body: '', json: null, error: 'connect failed' };
+	}
+	let b = body || '';
+	let host_hdr = (p == 80) ? host : `${host}:${p}`;
+	let req = `${method} ${path} HTTP/1.1\r\n` +
+		`Host: ${host_hdr}\r\n` +
+		`Connection: close\r\n`;
+	if (method == 'POST') {
+		req += `Content-Type: ${content_type || 'application/x-www-form-urlencoded'}\r\n`;
+		req += `Content-Length: ${length(b)}\r\n`;
+	}
+	req += (headers_extra || '') + '\r\n' + b;
+	if (!send_all(s, req, to * 1000)) {
+		s.close();
+		return { status: 0, headers: '', body: '', json: null, error: 'send failed' };
+	}
+	let res = read_http_response(s, to + 2);
+	s.close();
+	return res;
+}
+
+function stream_file_http(host, port, path, file_path, total_bytes, headers_extra, resp_timeout_s, on_progress) {
+	if (!valid_private_cam_ip(host)) {
+		return { status: 0, headers: '', body: '', json: null, error: 'Blocked non-RFC1918 IP' };
+	}
+	let p = port || 80;
+	let fh = open(file_path, 'r');
+	if (!fh) {
+		return { status: 0, headers: '', body: '', json: null, error: 'Failed to open firmware file' };
+	}
+	let s = socket.create(socket.AF_INET, socket.SOCK_STREAM);
+	if (!s) {
+		fh.close();
+		return { status: 0, headers: '', body: '', json: null, error: 'socket.create failed' };
+	}
+	s.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, 30);
+	s.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, resp_timeout_s || 90);
+	if (!s.connect(host, p)) {
+		fh.close();
+		s.close();
+		return { status: 0, headers: '', body: '', json: null, error: 'connect failed' };
+	}
+
+	let host_hdr = (p == 80) ? host : `${host}:${p}`;
+	let req_hdr = `POST ${path} HTTP/1.1\r\n` +
+		`Host: ${host_hdr}\r\n` +
+		`Content-Type: application/octet-stream\r\n` +
+		`Content-Length: ${total_bytes}\r\n` +
+		`Connection: close\r\n` +
+		(headers_extra || '') + '\r\n';
+
+	if (!send_all(s, req_hdr, 15000)) {
+		fh.close();
+		s.close();
+		return { status: 0, headers: '', body: '', json: null, error: 'Failed to send HTTP headers' };
+	}
+
+	let sent = 0;
+	let next_report = PROGRESS_STEP_BYTES;
+	let send_ok = true;
+	while (true) {
+		let chunk = fh.read(CHUNK_SIZE);
+		if (chunk == null) { send_ok = false; break; }
+		if (length(chunk) == 0) break;
+		if (!send_all(s, chunk, 30000)) {
+			send_ok = false;
+			break;
+		}
+		sent += length(chunk);
+		if (on_progress && sent >= next_report) {
+			on_progress(sent, total_bytes, false);
+			next_report = sent + PROGRESS_STEP_BYTES;
+		}
+	}
+	fh.close();
+
+	if (!send_ok || sent != total_bytes) {
+		// Even on early disconnect (e.g. 401/400/413 from server), try reading any error response
+		let err_res = read_http_response(s, 3);
+		s.close();
+		if (err_res.status > 0) return err_res;
+		return {
+			status: 0,
+			headers: '',
+			body: '',
+			json: null,
+			error: `Streaming interrupted after ${sent}/${total_bytes} bytes`
+		};
+	}
+
+	if (on_progress) on_progress(sent, total_bytes, true);
+	let res = read_http_response(s, resp_timeout_s || 90);
+	s.close();
+	return res;
+}
+
+function build_digest_auth(www_hdr, method, uri, user, pass) {
+	let rm = match(www_hdr, /realm="([^"]+)"/);
+	let nm = match(www_hdr, /nonce="([^"]+)"/);
+	if (!rm || !nm) return null;
+	let realm = rm[1];
+	let nonce = nm[1];
+	let qm = match(www_hdr, /qop="([^"]+)"/) || match(www_hdr, /qop=([^,[:space:]]+)/);
+	let om = match(www_hdr, /opaque="([^"]+)"/);
+	let ha1 = md5(`${user}:${realm}:${pass}`);
+	let ha2 = md5(`${method}:${uri}`);
+	let auth = '';
+	if (qm && index(qm[1], 'auth') >= 0) {
+		let nc = '00000001';
+		let cnonce = substr(hexenc(rand_bytes(8)), 0, 16);
+		let resp = md5(`${ha1}:${nonce}:${nc}:${cnonce}:auth:${ha2}`);
+		auth = `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${uri}", qop=auth, nc=${nc}, cnonce="${cnonce}", response="${resp}"`;
+	} else {
+		let resp = md5(`${ha1}:${nonce}:${ha2}`);
+		auth = `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${resp}"`;
+	}
+	if (om) auth += `, opaque="${om[1]}"`;
+	return auth;
+}
+
+function swann_http(method, cam, path, form_body, timeout_s) {
+	let extra = (method == 'POST') ? 'X-CCTV-Request: 1\r\n' : '';
+	let ct = 'application/x-www-form-urlencoded';
+	let res = http_request_raw(method, cam.ip, cam.port, path, ct, form_body || '', extra, timeout_s || 4);
+	if (res.status == 401 && cam.user && cam.pass) {
+		let wm = match(res.headers, /WWW-Authenticate:[[:space:]]*(Digest[^\r\n]+)/i);
+		if (wm) {
+			let auth = build_digest_auth(wm[1], method, path, cam.user, cam.pass);
+			if (auth) {
+				res = http_request_raw(method, cam.ip, cam.port, path, ct, form_body || '', extra + `Authorization: ${auth}\r\n`, timeout_s || 4);
+			}
+		} else if (match(res.headers, /WWW-Authenticate:[[:space:]]*Basic/i)) {
+			let bauth = b64enc(`${cam.user}:${cam.pass}`);
+			res = http_request_raw(method, cam.ip, cam.port, path, ct, form_body || '', extra + `Authorization: Basic ${bauth}\r\n`, timeout_s || 4);
+		}
+	}
+	return res;
+}
+
+function extract_thingino_cookie(hdrs) {
+	for (let ln in split(hdrs || '', /\r?\n/)) {
+		if (!match(lc(ln), /^set-cookie:/)) continue;
+		let m = match(ln, /thingino_session=([^;[:space:]]+)/);
+		if (m && length(m[1]) > 0) return m[1];
+	}
+	return '';
+}
+
+function thingino_get_auth_header(cam) {
+	if (cam.api_key && length(cam.api_key) > 0) {
+		return { ok: true, header: `X-API-Key: ${cam.api_key}\r\n`, is_cookie: false };
+	}
+	if (cam.pass && length(cam.pass) > 0) {
+		let p = cam.port || 80;
+		let host_hdr = (p == 80) ? cam.ip : `${cam.ip}:${p}`;
+		let extra = `Origin: http://${host_hdr}\r\nX-Requested-With: XMLHttpRequest\r\n`;
+		let json_body = sprintf('%J', {
+			username: cam.user || 'root',
+			password: b64enc(cam.pass || ''),
+			encoding: 'base64'
+		});
+		let r = http_request_raw('POST', cam.ip, p, '/x/login.cgi', 'application/json', json_body, extra, 5);
+		let cookie = extract_thingino_cookie(r.headers);
+		if (!cookie) {
+			let body = form_encode_obj({ username: cam.user || 'root', password: cam.pass });
+			let r2 = http_request_raw('POST', cam.ip, p, '/x/login.cgi', 'application/x-www-form-urlencoded', body, extra, 5);
+			cookie = extract_thingino_cookie(r2.headers);
+			if (!cookie) {
+				return { ok: false, error: `Thingino login failed on /x/login.cgi (HTTP ${r.status}).` };
+			}
+		}
+		return { ok: true, header: `Cookie: thingino_session=${cookie}\r\n`, is_cookie: true };
+	}
+	return { ok: true, header: '', is_cookie: false };
+}
+
+function thingino_get_status(cam, auth_ref) {
+	let p = cam.port || 80;
+	let host_hdr = (p == 80) ? cam.ip : `${cam.ip}:${p}`;
+	let base_extra = `Origin: http://${host_hdr}\r\nX-Requested-With: XMLHttpRequest\r\n`;
+	let res = http_request_raw('GET', cam.ip, p, '/x/json-ota.cgi', '', '', base_extra + (auth_ref.header || ''), 4);
+	// After reboot, session cookies expire; automatically re-login once if cookie auth gets 401
+	if (res.status == 401 && auth_ref.is_cookie && cam.pass) {
+		let re = thingino_get_auth_header(cam);
+		if (re.ok) {
+			auth_ref.header = re.header;
+			res = http_request_raw('GET', cam.ip, p, '/x/json-ota.cgi', '', '', base_extra + auth_ref.header, 4);
+		}
+	}
+	return res;
+}
+
+function load_camera_record(section) {
+	if (CAMERAS_JSON) {
+		let raw = readfile(CAMERAS_JSON);
+		if (!raw) return null;
+		let map = null;
+		try { map = json(raw); } catch (e) { return null; }
+		let c = map ? map[section] : null;
+		if (!c) return null;
+		return {
+			section: section,
+			name: c.name || section,
+			ip: c.ip || '',
+			port: int(c.port || 80) || 80,
+			user: c.user || (c.cam_type == 'thingino' ? 'root' : 'admin'),
+			pass: c.pass || '',
+			api_key: c.api_key || '',
+			cam_model: c.cam_model || '',
+			cam_type: c.cam_type || ''
+		};
+	}
+
+	if (!section || !match(section, /^[A-Za-z0-9_-]{1,32}$/)) return null;
+	let u = cursor();
+	let sec = u.get_all('cctv_nvr', section);
+	u.unload();
+	if (!sec || sec['.type'] != 'camera') return null;
+	let ip = sec.cam_ip || '';
+	if (!ip && sec.source) ip = extract_ip_from_source(sec.source);
+	return {
+		section: section,
+		name: sec.name || section,
+		ip: ip,
+		port: int(sec.cam_port || '80') || 80,
+		user: sec.cam_user || (sec.cam_type == 'thingino' ? 'root' : 'admin'),
+		pass: sec.cam_pass || '',
+		api_key: sec.cam_api_key || '',
+		cam_model: sec.cam_model || '',
+		cam_type: sec.cam_type || ''
+	};
+}
+
+function set_item(item, phase, percent, message, err) {
+	item.phase = phase;
+	if (percent != null) item.percent = percent;
+	if (message != null) item.message = message;
+	if (err != null) item.error = err;
+	save_state();
+}
+
+function run_swann_update(item, cam, fw, img_path, dry_run) {
+	let tag = cam.name;
+	set_item(item, 'preflight', 5, 'Checking Swann OTA status...', '');
+	log_line(tag, `Preflight GET /api/ota/status on ${cam.ip}`);
+
+	let pre = swann_http('GET', cam, '/api/ota/status', '', 5);
+	if (pre.status != 200 || !pre.json) {
+		let emsg = `Preflight failed: /api/ota/status returned HTTP ${pre.status}`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+	let ota = pre.json;
+	let ab_mode = !!ota.ab_mode;
+	let ota_mode = ota.ota_mode || (ab_mode ? 'ab_slots' : 'readonly');
+	item.ota_mode = ota_mode;
+
+	if (!ab_mode && ota_mode != 'legacy_mtd3') {
+		let emsg = `Camera does not support remote OTA (ab_mode=false, ota_mode=${ota_mode}). Update firmware via SD once to enable OTA.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+
+	let max_b = int(ota.max_ota_bytes || (ab_mode ? SWANN_AB_MAX_BYTES : SWANN_LEGACY_MAX_BYTES));
+	if (fw.size > max_b) {
+		let emsg = `Firmware size (${fw.size} B) exceeds camera max_ota_bytes (${max_b} B) for ${ota_mode}.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+	if (!ab_mode && fw.size > SWANN_LEGACY_MAX_BYTES) {
+		let emsg = `Firmware size (${fw.size} B) exceeds 2 MiB mtd3 limit for legacy_mtd3.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+
+	let prev_slot = ota.running_slot || '';
+	log_line(tag, `Preflight OK: mode=${ota_mode}, slot=${prev_slot}, max=${max_b} B`);
+
+	// Obtain fresh Digest challenge before streaming
+	let auth_hdr = '';
+	if (cam.user && cam.pass) {
+		let probe = http_request_raw('GET', cam.ip, cam.port, '/api/ota/status', '', '', '', 4);
+		if (probe.status == 401) {
+			let wm = match(probe.headers, /WWW-Authenticate:[[:space:]]*(Digest[^\r\n]+)/i);
+			if (wm) {
+				auth_hdr = build_digest_auth(wm[1], 'POST', '/api/ota/upload', cam.user, cam.pass) || '';
+			} else if (match(probe.headers, /WWW-Authenticate:[[:space:]]*Basic/i)) {
+				auth_hdr = 'Basic ' + b64enc(`${cam.user}:${cam.pass}`);
+			}
+		}
+	}
+
+	function build_upload_headers(auth_str) {
+		let h = 'X-CCTV-Request: 1\r\n' +
+			`X-OTA-SHA256: ${fw.sha256}\r\n` +
+			`X-OTA-Ver: ${fw.version}\r\n` +
+			`X-OTA-Target: swann-se3kpt\r\n`;
+		if (ota_mode == 'legacy_mtd3') h += 'X-OTA-Legacy: 1\r\n';
+		if (dry_run) h += 'X-OTA-DryRun: 1\r\n';
+		if (auth_str) h += `Authorization: ${auth_str}\r\n`;
+		return h;
+	}
+
+	set_item(item, 'uploading', 10, `Streaming ${fw.size} B to /api/ota/upload...`, '');
+	log_line(tag, `Streaming POST /api/ota/upload (${fw.size} B, mode=${ota_mode}, dry_run=${dry_run ? '1' : '0'})`);
+
+	let on_prog = function(sent, total, done_send) {
+		item.bytes_sent = sent;
+		let pct = done_send
+			? (dry_run ? 90 : 70)
+			: (10 + int((sent * (dry_run ? 75 : 55)) / (total > 0 ? total : 1)));
+		if (done_send) {
+			set_item(item, 'flashing', pct, dry_run ? 'Verifying image on camera...' : 'Flashing SPI NOR on camera...', '');
+		} else {
+			set_item(item, 'uploading', pct, `Uploading ${sent} / ${total} B...`, '');
+		}
+	};
+
+	let up = stream_file_http(cam.ip, cam.port, '/api/ota/upload', img_path, fw.size, build_upload_headers(auth_hdr), 90, on_prog);
+	if (up.status == 401 && cam.user && cam.pass) {
+		let wm2 = match(up.headers, /WWW-Authenticate:[[:space:]]*(Digest[^\r\n]+)/i);
+		if (wm2) {
+			let auth2 = build_digest_auth(wm2[1], 'POST', '/api/ota/upload', cam.user, cam.pass);
+			if (auth2) {
+				log_line(tag, 'Received 401 stale nonce on upload; retrying once with fresh Digest nonce');
+				item.bytes_sent = 0;
+				set_item(item, 'uploading', 10, 'Retrying upload with fresh Digest nonce...', '');
+				up = stream_file_http(cam.ip, cam.port, '/api/ota/upload', img_path, fw.size, build_upload_headers(auth2), 90, on_prog);
+			}
+		}
+	}
+
+	if (up.status != 200 || !up.json || !up.json.ok) {
+		let c_err = (up.json && (up.json.error || up.json.msg)) || up.error || up.body || `HTTP ${up.status}`;
+		let emsg = `Upload rejected (HTTP ${up.status}): ${c_err}`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', item.percent, emsg, emsg);
+		return false;
+	}
+
+	if (dry_run) {
+		let ok_msg = 'Dry-run verified on Swann camera (SHA-256 & SquashFS valid, flash untouched).';
+		log_line(tag, ok_msg);
+		set_item(item, 'done', 100, ok_msg, '');
+		return true;
+	}
+
+	let reboot_timeout = (REBOOT_TIMEOUT_OVERRIDE > 0) ? REBOOT_TIMEOUT_OVERRIDE : 150;
+
+	if (ota_mode == 'ab_slots') {
+		let written_slot = up.json.written_slot || ((prev_slot == 'a') ? 'b' : 'a');
+		set_item(item, 'rebooting', 75, `Flash complete; rebooting into slot ${written_slot}...`, '');
+		log_line(tag, `Flash written to slot ${written_slot}; triggering POST /api/reboot`);
+		swann_http('POST', cam, '/api/reboot', '', 4);
+
+		// Phase 1: Wait for camera to go offline (or fast reboot already complete)
+		let off_deadline = time() + ((reboot_timeout < 25) ? reboot_timeout : 25);
+		let fast_booted = null;
+		while (time() <= off_deadline) {
+			sleep(POLL_MS);
+			let p = swann_http('GET', cam, '/api/ota/status', '', 3);
+			if (p.status != 200 || !p.json) {
+				log_line(tag, 'Camera went offline for reboot');
+				break;
+			}
+			if (p.json.running_slot == written_slot) {
+				fast_booted = p.json;
+				break;
+			}
+		}
+
+		// Phase 2: Poll until camera returns online
+		set_item(item, 'verifying', 82, `Waiting for camera to boot slot ${written_slot}...`, '');
+		let post = fast_booted;
+		let deadline = time() + reboot_timeout;
+		let start_wait = time();
+		while (!post && time() <= deadline) {
+			sleep(POLL_MS);
+			let elapsed = time() - start_wait;
+			let pct = 82 + int((elapsed * 10) / (reboot_timeout > 0 ? reboot_timeout : 1));
+			if (pct > 92) pct = 92;
+			set_item(item, 'verifying', pct, `Waiting for camera boot (${elapsed}s / ${reboot_timeout}s)...`, '');
+			let p = swann_http('GET', cam, '/api/ota/status', '', 3);
+			if (p.status == 200 && p.json) {
+				post = p.json;
+				break;
+			}
+		}
+
+		if (!post) {
+			let emsg = `Boot timeout: camera did not come back online within ${reboot_timeout}s.`;
+			log_line(tag, emsg);
+			set_item(item, 'failed', 92, emsg, emsg);
+			return false;
+		}
+
+		if (post.running_slot != written_slot) {
+			let emsg = `A/B auto-rollback detected: camera booted slot "${post.running_slot}" instead of "${written_slot}".`;
+			log_line(tag, emsg);
+			set_item(item, 'rolled_back', 100, emsg, emsg);
+			return false;
+		}
+
+		let post_sha = lc(post.fw_sha256 || ((written_slot == 'b') ? (post.sha_b || '') : (post.sha_a || '')));
+		if (post_sha && post_sha != lc(fw.sha256)) {
+			let emsg = `Post-reboot SHA-256 mismatch (expected ${substr(fw.sha256, 0, 12)}, got ${substr(post_sha, 0, 12)}).`;
+			log_line(tag, emsg);
+			set_item(item, 'failed', 95, emsg, emsg);
+			return false;
+		}
+
+		// Commit trial slot if not already auto-committed
+		let already_committed = (post.active_slot == written_slot && (!post.try_slot || post.try_slot == '' || int(post.try_left || 0) == 0));
+		if (already_committed) {
+			let msg = `Slot ${written_slot} booted & already committed (${fw.version}).`;
+			log_line(tag, msg);
+			set_item(item, 'done', 100, msg, '');
+			return true;
+		}
+
+		set_item(item, 'committing', 95, `Committing trial slot ${written_slot}...`, '');
+		log_line(tag, `Calling POST /api/ota/commit for slot ${written_slot}`);
+		let cm = swann_http('POST', cam, '/api/ota/commit', '', 5);
+		if (cm.status != 200 || (cm.json && cm.json.ok === false)) {
+			let emsg = `Failed to commit slot ${written_slot} (HTTP ${cm.status}): ${(cm.json && (cm.json.error || cm.json.msg)) || cm.body}`;
+			log_line(tag, emsg);
+			set_item(item, 'failed', 95, emsg, emsg);
+			return false;
+		}
+		let done_msg = `Updated & committed A/B slot ${written_slot} (${fw.version}).`;
+		log_line(tag, done_msg);
+		set_item(item, 'done', 100, done_msg, '');
+		return true;
+	}
+
+	// Legacy mtd3 flow: camera detaches stage-2 flasher and auto-reboots
+	set_item(item, 'rebooting', 75, 'Camera flashing mtd3 in RAM stage-2 & auto-rebooting...', '');
+	log_line(tag, 'Legacy mtd3 accepted; waiting for stage-2 flash + auto-reboot');
+
+	let off_deadline = time() + ((reboot_timeout < 45) ? reboot_timeout : 45);
+	let fast_post = null;
+	while (time() <= off_deadline) {
+		sleep(POLL_MS);
+		let p = swann_http('GET', cam, '/api/ota/status', '', 3);
+		if (p.status != 200 || !p.json) {
+			log_line(tag, 'Camera went offline for legacy mtd3 reboot');
+			break;
+		}
+		let cur_sha = lc(p.json.fw_sha256 || p.json.sha_a || '');
+		if (cur_sha == lc(fw.sha256)) {
+			fast_post = p.json;
+			break;
+		}
+	}
+
+	set_item(item, 'verifying', 82, 'Waiting for camera to boot updated mtd3 rootfs...', '');
+	let post = fast_post;
+	let deadline = time() + reboot_timeout;
+	let start_wait = time();
+	while (!post && time() <= deadline) {
+		sleep(POLL_MS);
+		let elapsed = time() - start_wait;
+		let pct = 82 + int((elapsed * 14) / (reboot_timeout > 0 ? reboot_timeout : 1));
+		if (pct > 96) pct = 96;
+		set_item(item, 'verifying', pct, `Waiting for camera boot (${elapsed}s / ${reboot_timeout}s)...`, '');
+		let p = swann_http('GET', cam, '/api/ota/status', '', 3);
+		if (p.status == 200 && p.json) {
+			post = p.json;
+			break;
+		}
+	}
+
+	if (!post) {
+		let emsg = `Boot timeout: camera did not return online within ${reboot_timeout}s.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 96, emsg, emsg);
+		return false;
+	}
+
+	let final_sha = lc(post.fw_sha256 || post.sha_a || '');
+	if (final_sha != lc(fw.sha256)) {
+		let emsg = `Post-reboot SHA-256 mismatch (expected ${substr(fw.sha256, 0, 12)}, got ${final_sha ? substr(final_sha, 0, 12) : 'none'}).`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 98, emsg, emsg);
+		return false;
+	}
+
+	let ok_msg = `Legacy mtd3 firmware updated & verified (${fw.version}).`;
+	log_line(tag, ok_msg);
+	set_item(item, 'done', 100, ok_msg, '');
+	return true;
+}
+
+function run_thingino_update(item, cam, fw, img_path, dry_run) {
+	let tag = cam.name;
+	item.ota_mode = 'sysupgrade:' + fw.mode;
+	set_item(item, 'preflight', 5, 'Authenticating & checking Thingino OTA status...', '');
+	log_line(tag, `Preflight GET /x/json-ota.cgi on ${cam.ip}`);
+
+	let auth_ref = thingino_get_auth_header(cam);
+	if (!auth_ref.ok) {
+		log_line(tag, auth_ref.error);
+		set_item(item, 'failed', 0, auth_ref.error, auth_ref.error);
+		return false;
+	}
+
+	let pre = thingino_get_status(cam, auth_ref);
+	if (pre.status != 200 || !pre.json || pre.json.ok === false) {
+		let emsg = `Preflight failed: /x/json-ota.cgi returned HTTP ${pre.status}`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+	let info = pre.json;
+	if (info.busy) {
+		let emsg = 'Thingino camera reports OTA is already busy.';
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+
+	let cam_model = info.model || '';
+	if (fw.target_model && cam_model && cam_model != fw.target_model) {
+		let emsg = `Target board mismatch: camera is "${cam_model}", firmware targets "${fw.target_model}".`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+
+	let modes = (type(info.ota_modes) == 'array') ? info.ota_modes : ['rootfs', 'full'];
+	let mode_ok = false;
+	for (let m in modes) {
+		if (m == fw.mode) { mode_ok = true; break; }
+	}
+	if (!mode_ok) {
+		let emsg = `OTA mode "${fw.mode}" not supported by camera (supported: ${join(', ', modes)}).`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+
+	let free_tmp = int(info.free_tmp_bytes || 0);
+	if (fw.size + THINGINO_TMP_HEADROOM > free_tmp) {
+		let emsg = `Insufficient /tmp RAM on camera (${free_tmp} B free, require ${fw.size + THINGINO_TMP_HEADROOM} B).`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+	if (fw.mode == 'rootfs' && info.rootfs_bytes && fw.size > int(info.rootfs_bytes)) {
+		let emsg = `RootFS image (${fw.size} B) exceeds camera rootfs partition (${info.rootfs_bytes} B).`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+	if (fw.mode == 'full' && info.flash_bytes && fw.size != int(info.flash_bytes)) {
+		let emsg = `Full image (${fw.size} B) does not match camera flash size (${info.flash_bytes} B).`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
+
+	log_line(tag, `Preflight OK: model=${cam_model}, mode=${fw.mode}, free_tmp=${free_tmp} B`);
+
+	let target_id = cam_model || fw.target_model;
+	let qs = `sha256=${url_encode(fw.sha256)}&mode=${url_encode(fw.mode)}&target=${url_encode(target_id)}&ver=${url_encode(fw.version || '')}`;
+	if (dry_run) qs += '&dry_run=1';
+	let upload_path = `/x/json-ota.cgi?${qs}`;
+
+	let p = cam.port || 80;
+	let host_hdr = (p == 80) ? cam.ip : `${cam.ip}:${p}`;
+	let extra = `Origin: http://${host_hdr}\r\nX-Requested-With: XMLHttpRequest\r\n` + (auth_ref.header || '');
+
+	set_item(item, 'uploading', 10, `Streaming ${fw.size} B (${fw.mode}) to /x/json-ota.cgi...`, '');
+	log_line(tag, `Streaming POST /x/json-ota.cgi (mode=${fw.mode}, bytes=${fw.size}, dry_run=${dry_run ? '1' : '0'})`);
+
+	let on_prog = function(sent, total, done_send) {
+		item.bytes_sent = sent;
+		let pct = done_send
+			? (dry_run ? 90 : 70)
+			: (10 + int((sent * (dry_run ? 75 : 55)) / (total > 0 ? total : 1)));
+		if (done_send) {
+			set_item(item, 'flashing', pct, dry_run ? 'Verifying SHA-256 & header on camera...' : 'Verifying image & launching sysupgrade -x...', '');
+		} else {
+			set_item(item, 'uploading', pct, `Uploading ${sent} / ${total} B...`, '');
+		}
+	};
+
+	let up = stream_file_http(cam.ip, p, upload_path, img_path, fw.size, extra, 90, on_prog);
+	if (up.status != 200 || !up.json || !up.json.ok) {
+		let c_err = (up.json && (up.json.error || up.json.msg)) || up.error || up.body || `HTTP ${up.status}`;
+		let emsg = `Thingino OTA upload failed (HTTP ${up.status}): ${c_err}`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', item.percent, emsg, emsg);
+		return false;
+	}
+
+	if (dry_run) {
+		if (!up.json.dry_run || up.json.verified === false) {
+			let emsg = 'Thingino dry-run did not confirm verification.';
+			log_line(tag, emsg);
+			set_item(item, 'failed', 95, emsg, emsg);
+			return false;
+		}
+		let ok_msg = `Dry-run verified on Thingino (${fw.mode}, ${fw.size} B, SHA-256 & magic valid, flash untouched).`;
+		log_line(tag, ok_msg);
+		set_item(item, 'done', 100, ok_msg, '');
+		return true;
+	}
+
+	// Real sysupgrade: wait offline -> wait online -> verify fw_sha256
+	let reboot_timeout = (REBOOT_TIMEOUT_OVERRIDE > 0) ? REBOOT_TIMEOUT_OVERRIDE : 180;
+	set_item(item, 'rebooting', 75, 'Camera running sysupgrade -x & rebooting...', '');
+	log_line(tag, 'Thingino sysupgrade started; waiting for reboot');
+
+	let off_deadline = time() + ((reboot_timeout < 45) ? reboot_timeout : 45);
+	let fast_post = null;
+	while (time() <= off_deadline) {
+		sleep(POLL_MS);
+		let st = thingino_get_status(cam, auth_ref);
+		if (st.status != 200 || !st.json) {
+			log_line(tag, 'Thingino camera went offline for sysupgrade reboot');
+			break;
+		}
+		if (lc(st.json.fw_sha256 || '') == lc(fw.sha256)) {
+			fast_post = st.json;
+			break;
+		}
+	}
+
+	set_item(item, 'verifying', 82, 'Waiting for Thingino camera to boot back online...', '');
+	let post = fast_post;
+	let deadline = time() + reboot_timeout;
+	let start_wait = time();
+	while (!post && time() <= deadline) {
+		sleep(POLL_MS);
+		let elapsed = time() - start_wait;
+		let pct = 82 + int((elapsed * 14) / (reboot_timeout > 0 ? reboot_timeout : 1));
+		if (pct > 96) pct = 96;
+		set_item(item, 'verifying', pct, `Waiting for camera boot (${elapsed}s / ${reboot_timeout}s)...`, '');
+		let st = thingino_get_status(cam, auth_ref);
+		if (st.status == 200 && st.json && st.json.ok !== false) {
+			post = st.json;
+			break;
+		}
+	}
+
+	if (!post) {
+		let emsg = `Boot timeout: Thingino camera did not come back online within ${reboot_timeout}s.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 96, emsg, emsg);
+		return false;
+	}
+
+	let post_sha = lc(post.fw_sha256 || '');
+	if (post_sha != lc(fw.sha256)) {
+		let emsg = `Post-reboot SHA-256 mismatch (expected ${substr(fw.sha256, 0, 12)}, got ${post_sha ? substr(post_sha, 0, 12) : 'none'}).`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 98, emsg, emsg);
+		return false;
+	}
+
+	let done_msg = `Thingino ${fw.mode} updated & verified (${fw.version}).`;
+	log_line(tag, done_msg);
+	set_item(item, 'done', 100, done_msg, '');
+	return true;
+}
+
+function acquire_lock() {
+	let my_pid = readlink('/proc/self') || '';
+	if (!match(my_pid, /^[0-9]+$/)) my_pid = sprintf('%d', time());
+
+	let existing = trim(readfile(LOCK_FILE) || '');
+	if (match(existing, /^[0-9]+$/)) {
+		let pst = stat(`/proc/${existing}`);
+		if (pst) {
+			let cmd = readfile(`/proc/${existing}/cmdline`) || '';
+			if (index(cmd, 'cctv-nvr-ota-worker') >= 0 || index(cmd, 'ucode') >= 0) {
+				return false;
+			}
+		}
+		// Stale lock — clear cleanly
+		unlink(LOCK_FILE);
+		rmdir(LOCK_DIR);
+	}
+
+	if (!mkdir(LOCK_DIR, 0700)) {
+		let d_st = stat(LOCK_DIR);
+		if (d_st && (time() - (d_st.mtime || 0)) > 10 && !stat(LOCK_FILE)) {
+			rmdir(LOCK_DIR);
+			if (!mkdir(LOCK_DIR, 0700)) return false;
+		} else {
+			return false;
+		}
+	}
+
+	writefile(LOCK_FILE, `${my_pid}\n`);
+	chmod(LOCK_FILE, 0644);
+	return true;
+}
+
+function release_lock() {
+	unlink(LOCK_FILE);
+	rmdir(LOCK_DIR);
+}
+
+function main() {
+	let req_path = (length(ARGV) > 0 && ARGV[0]) ? ARGV[0] : (STATE_DIR + '/nvr_fw_job_req.json');
+	if (!acquire_lock()) {
+		warn('OTA worker lock busy; exiting.\n');
+		exit(2);
+	}
+
+	let exit_code = 0;
+	try {
+		// Reset job log for this run
+		writefile(LOG_FILE, '');
+		chmod(LOG_FILE, 0644);
+
+		let raw_req = readfile(req_path);
+		if (!raw_req) {
+			die(`Job request missing: ${req_path}`);
+		}
+		let req = json(raw_req);
+		let store_dir = req.store_dir || '/mnt/nvr/.fw_store';
+		let cat_raw = readfile(store_dir + '/catalog.json') || '[]';
+		let catalog = json(cat_raw);
+		let fw_by_id = {};
+		for (let img in (type(catalog) == 'array' ? catalog : [])) {
+			if (img && valid_fw_id(img.id)) fw_by_id[img.id] = img;
+		}
+
+		let dry_run = !!req.dry_run;
+		let stop_on_error = (req.stop_on_error !== false);
+		let req_cams = (type(req.cameras) == 'array') ? req.cameras : [];
+
+		let items = [];
+		let resolved = [];
+		for (let tc in req_cams) {
+			let sec = tc.section || '';
+			let fw_id = tc.fw_id || '';
+			let cam = load_camera_record(sec);
+			let fw = valid_fw_id(fw_id) ? fw_by_id[fw_id] : null;
+			let it = {
+				section: sec,
+				name: cam ? cam.name : sec,
+				ip: cam ? cam.ip : '',
+				platform: tc.platform || (cam && cam.cam_type == 'thingino' ? 'thingino-t23' : 'swann-se3kpt'),
+				fw_id: fw_id,
+				target_version: fw ? (fw.version || '') : '',
+				target_sha256: fw ? (fw.sha256 || '') : '',
+				ota_mode: '',
+				phase: 'queued',
+				percent: 0,
+				bytes_sent: 0,
+				total_bytes: fw ? int(fw.size || 0) : 0,
+				message: 'Queued',
+				error: ''
+			};
+			push(items, it);
+			push(resolved, { item: it, cam: cam, fw: fw });
+		}
+
+		job_state = {
+			job_id: req.job_id || sprintf('ota_%d', time()),
+			state: 'running',
+			dry_run: dry_run,
+			stop_on_error: stop_on_error,
+			started_at: time(),
+			updated_at: time(),
+			finished_at: 0,
+			current_index: 0,
+			summary: `Starting ${dry_run ? 'dry-run ' : ''}OTA job for ${length(items)} camera(s)...`,
+			items: items
+		};
+		save_state();
+		log_line('worker', `Started job ${job_state.job_id} (${length(items)} camera(s), dry_run=${dry_run ? 'true' : 'false'}, stop_on_error=${stop_on_error ? 'true' : 'false'})`);
+
+		let succeeded = 0;
+		let failed = 0;
+		let halted = false;
+
+		for (let i = 0; i < length(resolved); i++) {
+			let entry = resolved[i];
+			let item = entry.item;
+			let cam = entry.cam;
+			let fw = entry.fw;
+			job_state.current_index = i;
+
+			if (halted) {
+				set_item(item, 'skipped', 0, 'Skipped because an earlier camera failed (stop_on_error enabled).', '');
+				log_line(item.name, 'Skipped due to previous failure');
+				continue;
+			}
+
+			if (!cam) {
+				let emsg = `Camera section "${item.section}" not found.`;
+				log_line(item.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				failed++;
+				if (stop_on_error) halted = true;
+				continue;
+			}
+			if (!valid_private_cam_ip(cam.ip)) {
+				let emsg = `Refused non-RFC1918 IP "${cam.ip}".`;
+				log_line(cam.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				failed++;
+				if (stop_on_error) halted = true;
+				continue;
+			}
+			if (!fw) {
+				let emsg = `Firmware "${item.fw_id}" missing from catalog.`;
+				log_line(cam.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				failed++;
+				if (stop_on_error) halted = true;
+				continue;
+			}
+
+			let cam_platform = (cam.cam_type == 'thingino') ? 'thingino-t23' : (item.platform || 'swann-se3kpt');
+			if (cam_platform != fw.platform) {
+				let emsg = `Platform mismatch: camera is ${cam_platform}, firmware is ${fw.platform}.`;
+				log_line(cam.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				failed++;
+				if (stop_on_error) halted = true;
+				continue;
+			}
+
+			let img_path = `${store_dir}/${fw.id}.img`;
+			let fst = stat(img_path);
+			if (!fst || fst.type != 'file' || fst.size != int(fw.size || 0)) {
+				let emsg = `Firmware file missing or size mismatch on disk (${fw.id}.img).`;
+				log_line(cam.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				failed++;
+				if (stop_on_error) halted = true;
+				continue;
+			}
+			let disk_sha = lc(sha256_file(img_path) || '');
+			if (disk_sha != lc(fw.sha256 || '')) {
+				let emsg = `Firmware integrity check failed on disk for ${fw.id}.img.`;
+				log_line(cam.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				failed++;
+				if (stop_on_error) halted = true;
+				continue;
+			}
+
+			let ok = false;
+			if (cam_platform == 'thingino-t23') {
+				ok = run_thingino_update(item, cam, fw, img_path, dry_run);
+			} else {
+				ok = run_swann_update(item, cam, fw, img_path, dry_run);
+			}
+
+			if (ok) {
+				succeeded++;
+			} else {
+				failed++;
+				if (stop_on_error) halted = true;
+			}
+		}
+
+		job_state.state = (failed > 0) ? 'failed' : 'done';
+		job_state.finished_at = time();
+		job_state.summary = `${dry_run ? 'Dry-run' : 'Update'} finished: ${succeeded} succeeded, ${failed} failed.`;
+		save_state();
+		log_line('worker', job_state.summary);
+		exit_code = (failed > 0) ? 1 : 0;
+	} catch (e) {
+		let emsg = `Unhandled worker error: ${e}`;
+		log_line('worker', emsg);
+		if (job_state) {
+			job_state.state = 'failed';
+			job_state.finished_at = time();
+			job_state.summary = emsg;
+			save_state();
+		}
+		exit_code = 1;
+	}
+
+	release_lock();
+	exit(exit_code);
+}
+
+main();
