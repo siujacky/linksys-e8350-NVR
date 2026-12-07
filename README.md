@@ -44,6 +44,7 @@ Auto-refreshes every **3 seconds** (pauseable, zero page flicker):
 ### 5. Local DVR Event Capture & Fleet Firmware Updates (`Recordings & Cleanup` + `Firmware & Updates`)
 - **OpenWrt-Native Event Collector (`cctv-nvr-eventd`):** Accepts HMAC-SHA256 / Bearer-authenticated HTTP webhooks at `/api/events/ingest` (proxied via Nginx to `127.0.0.1:9995`), saves optional JPEG snapshots and daily JSONL indexes (`<storage>/events/YYYY-MM-DD.jsonl`), triggers MediaMTX event-recording via `PATCH /v3/config/paths/patch/<cam>`, overlays events onto the 24-hour timeline (`list_events` / `get_timeline`), and optionally forwards events to `fuss-nvr-link` for Fuss-Cam Cloud live notifications.
 - **Fleet Firmware & Updates (`/usr/libexec/cctv-nvr-ota-worker`):** Batch-checks and updates managed `cctv-sd` / OpenIPC / AX513 cameras across the air-gapped Camera LAN with SHA-256 verification and single-stream-per-camera recording deduplication.
+- **Unified Cloud Control Hub (`UDCP v1`):** When paired via `fuss-nvr-link`, exposes multi-channel P2P WebRTC live viewing, 24h timeline playback, live `cam_event` alerts, and per-channel `UDCP v1` device controls (`chime`, `siren`, `floodlight`, `ir_mode`, `ai_detect`, `ptz`) in one app (`https://fuss-cam.us` & `fuss-cam-mobile`). See [`docs/EVENT_CAPTURE_AND_FRAMEWORK.md`](docs/EVENT_CAPTURE_AND_FRAMEWORK.md).
 
 ---
 
