@@ -154,7 +154,7 @@ config_get() {{
     cam1_sub:name) eval "$1='front_door_sub'" ;;
     cam1_sub:source) eval "$1='rtsp://10.10.20.11:554/stream1'" ;;
     cam2:name) eval "$1='backyard'" ;;
-    cam2:source) eval "$1='rtsp://10.10.20.12:554/stream0'" ;;
+    cam2:source) eval "$1='rtsp://admin@10.10.20.12:554/ch0'" ;;
     *) eval "$1='${{4:-}}'" ;;
   esac
 }}
@@ -189,9 +189,12 @@ config_foreach() {{
         assert rec_val("front_door") == "yes", "front_door should record"
         assert rec_val("front_door_sub") == "no", "front_door_sub MUST be deduplicated (single-stream-per-camera guard)"
         assert rec_val("backyard") == "yes", "backyard should record"
+        assert "source: 'rtsp://10.10.20.12:554/ch0'" in yml, f"genconfig must strip bare user@ from RTSP URL:\n{yml}"
+        assert "rtsp://admin@" not in yml, f"bare admin@ leaked into mediamtx.yml:\n{yml}"
         log_txt = (t / "logger.txt").read_text(encoding="utf-8")
         assert "Skipping duplicate recording on front_door_sub" in log_txt
-    print("  [PASS] cctv-nvr-genconfig.sh single-stream-per-camera recording guard verified")
+        assert "Stripping empty-password username from backyard" in log_txt
+    print("  [PASS] cctv-nvr-genconfig.sh single-stream guard & bare-user RTSP sanitization verified")
 
 
 def check_sanitization() -> None:

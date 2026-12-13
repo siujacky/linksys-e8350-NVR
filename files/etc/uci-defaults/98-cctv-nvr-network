@@ -89,7 +89,7 @@ uci add_list dhcp.camlan.dhcp_option='3'
 uci add_list dhcp.camlan.dhcp_option='6'
 uci add_list dhcp.camlan.dhcp_option='42,10.10.20.1'
 uci set dhcp.@dnsmasq[0].dhcpscript='/usr/sbin/camlan-dhcp-event.sh'
-mkdir -p /tmp/camlan_new && chmod 0777 /tmp/camlan_new
+mkdir -p /tmp/camlan_new && chmod 0750 /tmp/camlan_new
 uci commit dhcp
 
 # 4. Firewall4: strict air-gap isolation for camlan (ZERO forwarding to lan/Internet)
@@ -144,6 +144,15 @@ uci set firewall.@rule[-1].name='Allow-CamLAN-Ping'
 uci set firewall.@rule[-1].src='camlan'
 uci set firewall.@rule[-1].proto='icmp'
 uci set firewall.@rule[-1].icmp_type='echo-request'
+uci set firewall.@rule[-1].target='ACCEPT'
+
+# Allow ONVIF WS-Discovery unicast ProbeMatches replies (sport 3702 -> ephemeral dport only)
+uci add firewall rule >/dev/null
+uci set firewall.@rule[-1].name='Allow-CamLAN-WSD'
+uci set firewall.@rule[-1].src='camlan'
+uci set firewall.@rule[-1].proto='udp'
+uci set firewall.@rule[-1].src_port='3702'
+uci set firewall.@rule[-1].dest_port='32768-60999'
 uci set firewall.@rule[-1].target='ACCEPT'
 
 uci commit firewall

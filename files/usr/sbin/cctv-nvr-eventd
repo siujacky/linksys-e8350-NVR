@@ -21,7 +21,7 @@
  */
 
 import { cursor } from 'uci';
-import { open, readfile, writefile, stat, mkdir, lsdir, popen } from 'fs';
+import { open, readfile, writefile, stat, mkdir, lsdir, popen, unlink, rmdir } from 'fs';
 import { sha256 } from 'digest';
 import * as socket from 'socket';
 
@@ -132,6 +132,10 @@ function load_cfg() {
 	let post_roll      = int(c.get('cctv_nvr', 'events', 'post_roll_sec') || '30');
 	let relay_url      = getenv('NVR_EVENTS_RELAY_URL') != null ? getenv('NVR_EVENTS_RELAY_URL') : (c.get('cctv_nvr', 'events', 'relay_url') || 'http://127.0.0.1:9994/internal/event');
 	let relay_secret   = getenv('NVR_EVENTS_RELAY_SECRET') || c.get('cctv_nvr', 'events', 'relay_secret') || '';
+	let retain_days    = int(c.get('cctv_nvr', 'events', 'retain_days') || '30');
+	if (retain_days < 1) retain_days = 1;
+	if (retain_days > 365) retain_days = 365;
+	let allow_open     = (getenv('NVR_EVENTS_ALLOW_OPEN') == '1');
 
 	let event_cams = {};
 	c.foreach('cctv_nvr', 'camera', function(s) {
@@ -140,7 +144,9 @@ function load_cfg() {
 			event_cams[nm] = true;
 		}
 	});
+	c.unload();
 
+	let storage_mounted = (is_mounted(pool) || is_mounted(ssd) || is_mounted(hdd));
 	let events_dir = env_dir;
 	if (!events_dir) {
 		if (is_mounted(pool)) events_dir = pool + '/events';
@@ -152,6 +158,12 @@ function load_cfg() {
 
 	return {
 		events_dir,
+		pool,
+		ssd,
+		hdd,
+		storage_mounted,
+		retain_days,
+		allow_open,
 		listen_addr,
 		listen_port,
 		webhook_token,
@@ -169,6 +181,8 @@ function load_cfg() {
 function http_request_simple(method, host, port, path, headers, body) {
 	let s = socket.connect(host, port, { family: socket.AF_INET, socktype: socket.SOCK_STREAM }, 2000);
 	if (!s) return { ok: false, status: 0 };
+	s.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, 2);
+	s.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, 2);
 	let req = `${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n`;
 	if (body != null) {
 		req += `Content-Length: ${length(body)}\r\n`;
@@ -179,7 +193,11 @@ function http_request_simple(method, host, port, path, headers, body) {
 	req += '\r\n';
 	if (body != null) req += body;
 	s.send(req);
-	let resp = s.recv(4096) || '';
+	let resp = '';
+	let rdy = socket.poll(2000, [s, socket.POLLIN]);
+	if (rdy && length(rdy) > 0 && (rdy[0][1] & (socket.POLLIN | socket.POLLHUP))) {
+		resp = s.recv(4096) || '';
+	}
 	s.close();
 	let m = match(resp, /^HTTP\/1\.[01]\s+([0-9]{3})/);
 	return { ok: m && int(m[1]) >= 200 && int(m[1]) < 300, status: m ? int(m[1]) : 0, raw: resp };
@@ -211,8 +229,8 @@ function parse_onvif_notifications(xml) {
 		let tm = match(block, /<[^>]*Topic[^>]*>([^<]+)<\/[^>]*Topic>/);
 		if (!tm) continue;
 		let topic = trim(tm[1]);
-		let sm = match(block, /Name=["'](?:State|IsMotion|IsPeople|LogicalState)["'][^>]*Value=["']([^"']+)["']/);
-		if (sm && lc(sm[1]) == 'false') continue;
+		let sm = match(block, /Name=["'](State|IsMotion|IsPeople|LogicalState)["'][^>]*Value=["']([^"']+)["']/);
+		if (sm && lc(sm[2]) == 'false') continue;
 		let um = match(block, /UtcTime=["']([^"']+)["']/);
 		push(out, {
 			topic: topic,
@@ -283,10 +301,15 @@ function record_event(cfg, payload, source_tag) {
 	fh.close();
 
 	if (cfg.event_cams[cam]) {
-		if (!active_rec_until[cam]) {
-			patch_mediamtx_record(cfg, cam, true);
+		let ext_ok = cfg.storage_mounted || is_mounted(cfg.pool) || is_mounted(cfg.ssd) || is_mounted(cfg.hdd);
+		if (!ext_ok) {
+			log_msg(`WARNING: Skipping event recording on ${cam} (no external storage mounted; protecting NAND flash)`);
+		} else {
+			if (!active_rec_until[cam]) {
+				patch_mediamtx_record(cfg, cam, true);
+			}
+			active_rec_until[cam] = now + cfg.post_roll;
 		}
-		active_rec_until[cam] = now + cfg.post_roll;
 	}
 
 	forward_to_relay(cfg, ev);
@@ -294,6 +317,10 @@ function record_event(cfg, payload, source_tag) {
 }
 
 function check_auth(cfg, hdrs, raw_body) {
+	if (!cfg.webhook_token && !cfg.webhook_secret) {
+		if (cfg.allow_open) return null;
+		return 'webhook auth not configured (set cctv_nvr.events.webhook_token or webhook_secret)';
+	}
 	if (cfg.webhook_token) {
 		let auth = hdrs['authorization'] || '';
 		let want = 'Bearer ' + cfg.webhook_token;
@@ -324,10 +351,20 @@ function send_http_json(cli, code, reason, obj) {
 }
 
 function handle_client(cfg, cli) {
+	cli.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, 3);
+	cli.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, 3);
 	let buf = '';
 	let deadline = time() + 5;
 	let hdr_end = -1;
 	while (time() <= deadline && length(buf) < MAX_BODY_BYTES + 8192) {
+		let rem_ms = (deadline - time()) * 1000;
+		if (rem_ms <= 0) break;
+		if (rem_ms > 2000) rem_ms = 2000;
+		let rdy = socket.poll(rem_ms, [cli, socket.POLLIN]);
+		if (!rdy || length(rdy) == 0) continue;
+		let flags = rdy[0][1];
+		if (flags & (socket.POLLERR | socket.POLLNVAL)) break;
+		if (!(flags & (socket.POLLIN | socket.POLLHUP))) continue;
 		let chunk = cli.recv(4096);
 		if (!chunk || length(chunk) == 0) break;
 		buf += chunk;
@@ -336,7 +373,7 @@ function handle_client(cfg, cli) {
 		}
 		if (hdr_end >= 0) {
 			let head = substr(buf, 0, hdr_end);
-			let cm = match(head, /\r\n[Cc]ontent-[Ll]ength:\s*([0-9]+)/);
+			let cm = match(lc(head), /\r\ncontent-length:\s*([0-9]+)/);
 			let clen = cm ? int(cm[1]) : 0;
 			if (clen > MAX_BODY_BYTES) {
 				send_http_json(cli, 413, 'Payload Too Large', { ok: false, error: 'payload too large' });
@@ -401,6 +438,36 @@ function expire_recordings(cfg) {
 	}
 }
 
+function prune_housekeeping(cfg) {
+	let now = time();
+	for (let k, ts in dedup_map) {
+		if (!ts || (now - ts) >= (DEDUP_WINDOW_S * 2)) {
+			delete dedup_map[k];
+		}
+	}
+	let cutoff_day = utc_date(now - (cfg.retain_days * 86400));
+	let entries = lsdir(cfg.events_dir) || [];
+	for (let fn in entries) {
+		let m = match(fn, /^([0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl$/);
+		if (m && m[1] < cutoff_day) {
+			unlink(`${cfg.events_dir}/${fn}`);
+		}
+	}
+	let sdir = `${cfg.events_dir}/snaps`;
+	let sdays = lsdir(sdir) || [];
+	for (let dn in sdays) {
+		if (!match(dn, /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/)) continue;
+		if (dn < cutoff_day) {
+			let dpath = `${sdir}/${dn}`;
+			for (let sf in (lsdir(dpath) || [])) {
+				if (sf == '.' || sf == '..') continue;
+				unlink(`${dpath}/${sf}`);
+			}
+			rmdir(dpath);
+		}
+	}
+}
+
 function main() {
 	let cfg = load_cfg();
 	let srv = socket.listen(cfg.listen_addr, cfg.listen_port, {
@@ -412,8 +479,12 @@ function main() {
 		log_msg(`FATAL: cannot listen on ${cfg.listen_addr}:${cfg.listen_port}`);
 		exit(1);
 	}
-	log_msg(`listening on ${cfg.listen_addr}:${cfg.listen_port} (events_dir=${cfg.events_dir})`);
+	if (!cfg.webhook_token && !cfg.webhook_secret && !cfg.allow_open) {
+		log_msg('WARNING: webhook_token and webhook_secret are both empty — /api/events/ingest will reject requests (401) until configured');
+	}
+	log_msg(`listening on ${cfg.listen_addr}:${cfg.listen_port} (events_dir=${cfg.events_dir}, retain=${cfg.retain_days}d)`);
 
+	let last_maint = time();
 	for (;;) {
 		let ready = socket.poll(1000, [srv, socket.POLLIN]);
 		if (ready && length(ready) > 0) {
@@ -424,6 +495,12 @@ function main() {
 			}
 		}
 		expire_recordings(cfg);
+		let now = time();
+		if ((now - last_maint) >= 60) {
+			last_maint = now;
+			cfg = load_cfg();
+			prune_housekeeping(cfg);
+		}
 	}
 }
 

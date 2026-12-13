@@ -379,7 +379,7 @@ return view.extend({
 
 		var ipInput = E('input', { 'id': 'nvr-adopt-ip', 'type': 'text', 'class': 'cbi-input-text', 'value': client.ip || '10.10.20.100' });
 		var userInput = E('input', { 'id': 'nvr-adopt-user', 'type': 'text', 'class': 'cbi-input-text', 'value': qr.user || 'admin' });
-		var passInput = E('input', { 'id': 'nvr-adopt-pass', 'type': 'password', 'class': 'cbi-input-text', 'value': qr.password || '', 'placeholder': 'Leave blank if fresh cctv-sd' });
+		var passInput = E('input', { 'id': 'nvr-adopt-pass', 'type': 'password', 'class': 'cbi-input-text', 'value': qr.password || '', 'placeholder': 'Leave blank if camera has no password' });
 		var syncNtpChk = E('input', { 'id': 'nvr-adopt-ntp', 'type': 'checkbox', 'checked': 'checked' });
 
 		var defaultCamName = self.pickNextCamName(pageData.cameras);
@@ -422,13 +422,17 @@ return view.extend({
 		function runProbe() {
 			if (probeBtn) probeBtn.disabled = true;
 			dom.content(probeBox, E('p', { 'class': 'spinning' },
-				_('Probing ') + ipInput.value + _(' (cctv-sd + ONVIF + fast RTSP DESCRIBE)...')));
+				_('Probing ') + ipInput.value + _(' (managed API + ONVIF + fast RTSP DESCRIBE)...')));
 			callProbeCamera(ipInput.value, userInput.value, passInput.value, onvifInfo.xaddr || '', !!syncNtpChk.checked).then(function(r) {
 				if (probeBtn) probeBtn.disabled = false;
 				if (r && r.is_cctv_sd) {
 					detectedCctvSd = true;
 					cctvSdLabel.style.display = '';
 					cctvSdControl.style.display = '';
+				} else {
+					detectedCctvSd = false;
+					cctvSdLabel.style.display = 'none';
+					cctvSdControl.style.display = 'none';
 				}
 				if (!r || !r.streams || r.streams.length === 0) {
 					dom.content(probeBox, [
@@ -445,13 +449,18 @@ return view.extend({
 						r.output + (r.ntp_synced ? ' · NTP Synced (10.10.20.1)' : ''))
 				];
 				if (r.is_cctv_sd) {
+					var pCaps = r.capabilities || (r.cctv_sd_info && r.cctv_sd_info.capabilities) || {};
+					var isBulb = (pCaps.floodlight === true && pCaps.ptz === false);
 					parts.push(E('div', { 'style': 'margin-bottom:6px;padding:6px 10px;background:rgba(175,82,222,0.12);color:#6e38c9;border-radius:8px;font-size:12px;font-weight:600' },
 						r.supports_adopt
-							? _('cctv-sd Managed Adoption Ready: NVR will lock the camera Web UI and manage PTZ/settings right inside LuCI!')
-							: _('cctv-sd Detected (v0.8/v0.9): NVR will adopt HD+SD streams & enable PTZ/Settings inside LuCI (WebUI lock activates once /api/adopt is added on camera).')));
+							? (isBulb
+								? _('Managed Bulb Cam Ready: NVR will lock the camera Web UI and manage E26 Floodlight/settings right inside LuCI!')
+								: _('Managed Adoption Ready: NVR will lock the camera Web UI and manage PTZ/settings right inside LuCI!'))
+							: _('Managed Camera Detected (legacy): NVR will adopt HD+SD streams & enable settings inside LuCI.')));
 				}
 				r.streams.forEach(function(st) {
-					var meta = (st.codec ? (st.codec.toUpperCase() + ' ' + st.width + 'x' + st.height + (st.fps ? ' @ ' + st.fps : '')) : st.method);
+					var resStr = (st.width > 0 && st.height > 0) ? (' ' + st.width + 'x' + st.height) : '';
+					var meta = (st.codec ? (st.codec.toUpperCase() + resStr + (st.fps ? ' @ ' + st.fps : '')) : st.method);
 					parts.push(E('div', { 'style': 'font-size:12.5px;margin-bottom:3px' }, [
 						E('strong', {}, st.label + ': '),
 						E('span', { 'style': 'color:#0071e3' }, meta)
@@ -497,25 +506,28 @@ return view.extend({
 				}
 				promise.then(function(r) {
 					adoptBtn.disabled = false;
-					ui.hideModal();
 					if (r && r.code === 0) {
+						ui.hideModal();
 						var rtspFinal = apple.rtspProxyUrl(host, r.rtsp_port || rtspPort, r.name);
 						var webrtcFinal = getWebrtcBase(host, r.webrtc_port || webrtcPort) + '/' + encodeURIComponent(r.name) + '/';
 						ui.addNotification(null, E('div', {}, [
 							E('p', { 'style': 'font-weight:600;color:#1f8a3b' }, r.output),
 							E('p', {}, [
 								E('strong', {}, _('Home LAN RTSP: ')), E('code', {}, rtspFinal), ' ',
-								E('a', { 'class': 'btn cbi-button-action', 'href': webrtcFinal, 'target': '_blank', 'rel': 'noopener noreferrer' }, _('Open WebRTC Live View'))
+								E('a', { 'class': 'btn cbi-button-action', 'href': webrtcFinal, 'target': '_blank', 'rel': 'noopener noreferrer' }, _('Open WebRTC Live View')), ' ',
+								E('button', { 'type': 'button', 'class': 'btn', 'click': function() { window.location.reload(); } }, _('Refresh Table'))
 							])
 						]), 'info');
-						setTimeout(function() { window.location.reload(); }, 900);
 					} else {
-						ui.addNotification(null, E('p', {}, (r && r.output) || _('Adoption failed.')), 'danger');
+						var failMsg = (r && r.output) || _('Adoption failed.');
+						dom.content(probeBox, E('div', { 'style': 'color:#d70015;font-weight:600' }, failMsg));
+						ui.addNotification(null, E('p', {}, failMsg), 'danger');
 					}
 				}).catch(function(err) {
 					adoptBtn.disabled = false;
-					ui.hideModal();
-					ui.addNotification(null, E('p', {}, _('Adoption error: ') + String((err && err.message) || err)), 'danger');
+					var errMsg = _('Adoption error: ') + String((err && err.message) || err);
+					dom.content(probeBox, E('div', { 'style': 'color:#d70015;font-weight:600' }, errMsg));
+					ui.addNotification(null, E('p', {}, errMsg), 'danger');
 				});
 			}
 		}, _('1-Click Adopt Camera'));
@@ -605,6 +617,10 @@ return view.extend({
 		]);
 		var customPort = E('input', { 'id': 'nvr-proxy-port', 'type': 'number', 'class': 'cbi-input-text', 'value': '80', 'min': '1', 'max': '65535', 'style': 'width:110px' });
 		portSelect.addEventListener('change', function() { if (portSelect.value !== 'custom') customPort.value = portSelect.value; });
+		customPort.addEventListener('input', function() {
+			var v = String(customPort.value || '').trim();
+			portSelect.value = (['80', '443', '8000', '8080'].indexOf(v) >= 0) ? v : 'custom';
+		});
 
 		var openBtn = E('button', {
 			'type': 'button',
@@ -614,20 +630,21 @@ return view.extend({
 				var p = parseInt(customPort.value, 10) || 80;
 				callOpenProxy(client.ip, p, client.mac || '').then(function(r) {
 					openBtn.disabled = false;
-					ui.hideModal();
 					if (r && r.code === 0) {
+						ui.hideModal();
 						var url = origin + (r.path || ('/proxy/' + macSlug + '/'));
 						ui.addNotification(null, E('div', {}, [
 							E('p', {}, r.output),
-							E('p', {}, E('a', { 'class': 'btn cbi-button-action', 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, _('Open Camera Web UI (') + url + ')'))
+							E('p', {}, [
+								E('a', { 'class': 'btn cbi-button-action', 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, _('Open Camera Web UI (') + url + ')'), ' ',
+								E('button', { 'type': 'button', 'class': 'btn', 'click': function() { window.location.reload(); } }, _('Refresh Table'))
+							])
 						]), 'info');
-						setTimeout(function() { window.location.reload(); }, 900);
 					} else {
-						ui.addNotification(null, E('p', {}, (r && r.output) || 'Failed to open Nginx proxy.'), 'danger');
+						ui.addNotification(null, E('p', {}, (r && r.output) || _('Failed to open Nginx proxy.')), 'danger');
 					}
 				}).catch(function(err) {
 					openBtn.disabled = false;
-					ui.hideModal();
 					ui.addNotification(null, E('p', {}, _('Proxy error: ') + String((err && err.message) || err)), 'danger');
 				});
 			}
@@ -708,8 +725,12 @@ return view.extend({
 						'class': 'nvr-btn nvr-btn-sm',
 						'click': function() {
 							dismissBtn.disabled = true;
-							callDismissNew(nd.mac).then(function() {
-								window.location.reload();
+							callDismissNew(nd.mac).then(function(r) {
+								if (r && r.code === 0) window.location.reload();
+								else {
+									dismissBtn.disabled = false;
+									ui.addNotification(null, E('p', {}, (r && r.output) || _('Dismiss failed.')), 'danger');
+								}
 							}).catch(function(err) {
 								dismissBtn.disabled = false;
 								ui.addNotification(null, E('p', {}, _('Dismiss error: ') + String((err && err.message) || err)), 'danger');
@@ -797,22 +818,27 @@ return view.extend({
 					if (c.managed_section) {
 						var mainCam = (c.cameras && c.cameras.length > 0) ? c.cameras[0] : c.managed_section;
 						var wrUrl = getWebrtcBase(host, webrtcPort) + '/' + encodeURIComponent(mainCam) + '/';
+						var cCaps = c.capabilities || {};
+						var manageLabel = (cCaps.ptz === false && cCaps.floodlight)
+							? _('Manage (Bulb/Settings)')
+							: (cCaps.ptz === false ? _('Manage (Settings)') : _('Manage (PTZ/Settings)'));
 						actBtns.push(E('button', {
 							'type': 'button',
 							'class': 'nvr-btn nvr-btn-primary nvr-btn-sm',
 							'click': function() { sdPanel.openManageModal(c.managed_section, mainCam, wrUrl); }
-						}, _('Manage (PTZ/Settings)')));
+						}, manageLabel));
 					} else {
+						var adoptLabel = (c.cameras && c.cameras.length > 0) ? _('Re-Adopt') : _('Adopt');
 						actBtns.push(E('button', {
 							'type': 'button',
 							'class': 'nvr-btn nvr-btn-primary nvr-btn-sm',
 							'click': function() { self.showAdoptModal(c, d); }
-						}, _('Adopt')));
+						}, adoptLabel));
 					}
 					if (!c.webui_locked) {
 						actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-soft-blue nvr-btn-sm', 'click': function() { self.showProxyModal(c); } }, _('Web UI')));
 					}
-					actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'disabled': !c.mac, 'click': function() { self.showStaticModal(c); } }, _('Static IP')));
+					actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'disabled': c.mac ? null : '', 'click': function() { self.showStaticModal(c); } }, _('Static IP')));
 					actBtns.push(E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() { self.showOnboardModal(c); } }, _('10m Cloud')));
 
 					return E('tr', {}, [
@@ -879,8 +905,12 @@ return view.extend({
 			'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
 			'click': function() {
 				lockAllBtn.disabled = true;
-				callLockdownOnboard('ALL').then(function() {
-					window.location.reload();
+				callLockdownOnboard('ALL').then(function(r) {
+					if (r && r.code === 0) window.location.reload();
+					else {
+						lockAllBtn.disabled = false;
+						ui.addNotification(null, E('p', {}, (r && r.output) || _('Lockdown failed.')), 'danger');
+					}
 				}).catch(function(err) {
 					lockAllBtn.disabled = false;
 					ui.addNotification(null, E('p', {}, _('Lockdown error: ') + String((err && err.message) || err)), 'danger');
@@ -893,8 +923,12 @@ return view.extend({
 			'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
 			'click': function() {
 				closeAllBtn.disabled = true;
-				callCloseProxy('ALL').then(function() {
-					window.location.reload();
+				callCloseProxy('ALL').then(function(r) {
+					if (r && r.code === 0) window.location.reload();
+					else {
+						closeAllBtn.disabled = false;
+						ui.addNotification(null, E('p', {}, (r && r.output) || _('Close proxies failed.')), 'danger');
+					}
 				}).catch(function(err) {
 					closeAllBtn.disabled = false;
 					ui.addNotification(null, E('p', {}, _('Close proxies error: ') + String((err && err.message) || err)), 'danger');
@@ -1006,8 +1040,12 @@ return view.extend({
 									'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
 									'click': function() {
 										lockBtn.disabled = true;
-										callLockdownOnboard(ob.ip).then(function() {
-											window.location.reload();
+										callLockdownOnboard(ob.ip).then(function(r) {
+											if (r && r.code === 0) window.location.reload();
+											else {
+												lockBtn.disabled = false;
+												ui.addNotification(null, E('p', {}, (r && r.output) || _('Lockdown failed.')), 'danger');
+											}
 										}).catch(function(err) {
 											lockBtn.disabled = false;
 											ui.addNotification(null, E('p', {}, _('Lockdown error: ') + String((err && err.message) || err)), 'danger');
@@ -1049,8 +1087,12 @@ return view.extend({
 									'class': 'nvr-btn nvr-btn-danger nvr-btn-sm',
 									'click': function() {
 										closeBtn.disabled = true;
-										callCloseProxy(p.section).then(function() {
-											window.location.reload();
+										callCloseProxy(p.section).then(function(r) {
+											if (r && r.code === 0) window.location.reload();
+											else {
+												closeBtn.disabled = false;
+												ui.addNotification(null, E('p', {}, (r && r.output) || _('Close proxy failed.')), 'danger');
+											}
 										}).catch(function(err) {
 											closeBtn.disabled = false;
 											ui.addNotification(null, E('p', {}, _('Close proxy error: ') + String((err && err.message) || err)), 'danger');

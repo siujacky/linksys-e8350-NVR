@@ -10,6 +10,8 @@ var callStatus = rpc.declare({ object: 'luci.cctv_nvr', method: 'status', expect
 var callGetTimeline = rpc.declare({ object: 'luci.cctv_nvr', method: 'get_timeline', params: ['camera', 'date'], expect: {} });
 var callSdPtz = rpc.declare({ object: 'luci.cctv_nvr', method: 'cctv_sd_ptz', params: ['section', 'action', 'speed'], expect: {} });
 var callSdTalkToken = rpc.declare({ object: 'luci.cctv_nvr', method: 'cctv_sd_talk_token', params: ['section'], expect: {} });
+var callSdStatus = rpc.declare({ object: 'luci.cctv_nvr', method: 'cctv_sd_status', params: ['section'], expect: {} });
+var callSdSetConfig = rpc.declare({ object: 'luci.cctv_nvr', method: 'cctv_sd_set_config', params: ['section', 'params'], expect: {} });
 
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function fmtHMS(secOfDay) {
@@ -453,7 +455,10 @@ CameraAudioBackchannel.prototype.toggleTalk = function() {
 				}
 			};
 			src.connect(sp);
-			sp.connect(ctx.destination);
+			var zeroGain = ctx.createGain();
+			zeroGain.gain.value = 0;
+			sp.connect(zeroGain);
+			zeroGain.connect(ctx.destination);
 			self.procNode = sp;
 
 			self.safetyTimer = setTimeout(function() { self.stop(false); }, 300000);
@@ -512,7 +517,10 @@ CameraAudioBackchannel.prototype.toggleAlarm = function() {
 
 function grabCanvasSnapshot(videoEl, camName) {
 	try {
-		if (!videoEl || !videoEl.videoWidth) { alert('Wait for a video frame to load first.'); return; }
+		if (!videoEl || !videoEl.videoWidth) {
+			ui.addNotification(null, E('p', {}, _('Wait for a video frame to load before taking a snapshot.')), 'info');
+			return;
+		}
 		var c = document.createElement('canvas');
 		c.width = videoEl.videoWidth;
 		c.height = videoEl.videoHeight;
@@ -522,7 +530,7 @@ function grabCanvasSnapshot(videoEl, camName) {
 		a.download = (camName || 'camera') + '_' + new Date().toISOString().replace(/[:.]/g, '-') + '.png';
 		a.click();
 	} catch (e) {
-		alert('Snapshot error: ' + e.message);
+		ui.addNotification(null, E('p', {}, _('Snapshot error: ') + String((e && e.message) || e)), 'danger');
 	}
 }
 
@@ -590,7 +598,8 @@ return view.extend({
 					name: p.name,
 					record: !!p.record,
 					managed: !!(p.managed_info && p.managed_info.managed),
-					webui_locked: !!(p.managed_info && p.managed_info.webui_locked)
+					webui_locked: !!(p.managed_info && p.managed_info.webui_locked),
+					capabilities: (p.managed_info && p.managed_info.capabilities) || null
 				});
 			}
 		});
@@ -679,8 +688,15 @@ return view.extend({
 					'type': 'button',
 					'class': 'nvr-icon-btn',
 					'title': _('Toggle Audio'),
-					'aria-label': _('Unmute ') + cam.name
+					'aria-label': _('Unmute ') + cam.name,
+					'aria-pressed': 'false'
 				}, '🔇');
+				function syncTileMuteUi() {
+					muteBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+					muteBtn.setAttribute('aria-label', (videoEl.muted ? _('Unmute ') : _('Mute ')) + cam.name);
+					muteBtn.setAttribute('aria-pressed', videoEl.muted ? 'false' : 'true');
+				}
+				videoEl.addEventListener('volumechange', syncTileMuteUi);
 				var tileEl;
 				var session = null;
 
@@ -709,8 +725,7 @@ return view.extend({
 				muteBtn.addEventListener('click', function(ev) {
 					ev.stopPropagation();
 					videoEl.muted = !videoEl.muted;
-					muteBtn.textContent = videoEl.muted ? '🔇' : '🔊';
-					muteBtn.setAttribute('aria-label', (videoEl.muted ? _('Unmute ') : _('Mute ')) + cam.name);
+					syncTileMuteUi();
 				});
 
 				var tlBtn = E('button', {
@@ -762,7 +777,13 @@ return view.extend({
 				var ptzBtn = '';
 				var micBtn = '';
 				var alarmBtn = '';
-				if (cam.managed && cam.section) {
+				var lightBtn = '';
+				var camCaps = cam.capabilities || {};
+				var hasPtz = !!(cam.managed && cam.section && camCaps.ptz !== false);
+				var hasTalkWs = !!(cam.managed && cam.section && camCaps.talk_ws !== false);
+				var hasFloodlight = !!(cam.managed && cam.section && camCaps.floodlight === true);
+
+				if (hasPtz) {
 					var ptzOpen = false;
 					ptzPadEl = buildPtzPadEl(cam.section, true, self._blurCleanups);
 					ptzBtn = E('button', {
@@ -779,12 +800,19 @@ return view.extend({
 							tileEl.classList.toggle('touch-show', ptzOpen);
 						}
 					}, '🕹️ PTZ');
+				}
 
+				if (hasTalkWs) {
 					var audioCtrl = new CameraAudioBackchannel(cam.section, videoEl, function(ast, msg) {
-						micBtn.classList.toggle('is-talking', ast === 'talking' || ast === 'connecting_talk');
+						var talking = (ast === 'talking' || ast === 'connecting_talk');
+						var alarming = (ast === 'alarm' || ast === 'connecting_alarm');
+						micBtn.classList.toggle('is-talking', talking);
+						micBtn.setAttribute('aria-pressed', talking ? 'true' : 'false');
 						micBtn.textContent = (ast === 'talking') ? '🔴 Talking' : (ast === 'connecting_talk' ? '🎤 ...' : '🎤 Mic');
-						alarmBtn.classList.toggle('is-alarm', ast === 'alarm' || ast === 'connecting_alarm');
+						alarmBtn.classList.toggle('is-alarm', alarming);
+						alarmBtn.setAttribute('aria-pressed', alarming ? 'true' : 'false');
 						alarmBtn.textContent = (ast === 'alarm') ? '🚨 Stop' : (ast === 'connecting_alarm' ? '🚨 ...' : '🚨 Alarm');
+						syncTileMuteUi();
 						if (ast === 'need_https') showTileMsg(msg, true);
 						else if (ast === 'error') showTileMsg(msg, false);
 						else if (ast === 'talking' || ast === 'alarm') showTileMsg(msg, false);
@@ -796,6 +824,7 @@ return view.extend({
 						'type': 'button', 'class': 'nvr-icon-btn',
 						'title': _('2-Way Talk Microphone'),
 						'aria-label': _('Toggle 2-way talk microphone for ') + cam.name,
+						'aria-pressed': 'false',
 						'click': function(ev) { ev.stopPropagation(); audioCtrl.toggleTalk(); }
 					}, '🎤 Mic');
 
@@ -803,8 +832,51 @@ return view.extend({
 						'type': 'button', 'class': 'nvr-icon-btn',
 						'title': _('Play / Stop Loud Alarm Siren on Camera Speaker'),
 						'aria-label': _('Toggle alarm siren for ') + cam.name,
+						'aria-pressed': 'false',
 						'click': function(ev) { ev.stopPropagation(); audioCtrl.toggleAlarm(); }
 					}, '🚨 Alarm');
+				}
+
+				if (hasFloodlight) {
+					var bulbOn = null;
+					lightBtn = E('button', {
+						'type': 'button', 'class': 'nvr-icon-btn',
+						'title': _('Toggle E26 Floodlight'),
+						'aria-label': _('Toggle floodlight for ') + cam.name,
+						'aria-pressed': 'false',
+						'click': function(ev) {
+							ev.stopPropagation();
+							lightBtn.disabled = true;
+							var doToggle = function(curOn) {
+								var nextOn = !curOn;
+								callSdSetConfig(cam.section, { floodlight: nextOn ? '1' : '0' }).then(function(r) {
+									lightBtn.disabled = false;
+									if (r && r.code === 0) {
+										bulbOn = nextOn;
+										lightBtn.classList.toggle('is-active', bulbOn);
+										lightBtn.setAttribute('aria-pressed', bulbOn ? 'true' : 'false');
+										lightBtn.textContent = bulbOn ? '💡 On' : '💡 Off';
+										showTileMsg(bulbOn ? _('Floodlight ON') : _('Floodlight OFF'), false);
+									} else {
+										showTileMsg((r && r.output) || _('Light toggle failed'), false);
+									}
+								}).catch(function(err) {
+									lightBtn.disabled = false;
+									showTileMsg(_('Light error: ') + String((err && err.message) || err), false);
+								});
+							};
+							if (bulbOn === null) {
+								callSdStatus(cam.section).then(function(sr) {
+									var ccf = (sr && sr.config) || {};
+									var cst = (sr && sr.status) || {};
+									var cur = !!(ccf.floodlight === true || ccf.floodlight === 1 || ccf.floodlight === '1' || cst.floodlight === true || cst.floodlight === 1 || cst.floodlight === '1');
+									doToggle(cur);
+								}).catch(function() { doToggle(false); });
+							} else {
+								doToggle(bulbOn);
+							}
+						}
+					}, '💡 Light');
 				}
 
 				tileEl = E('div', {
@@ -824,7 +896,7 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'nvr-tile-hud-bot' }, [
-						E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [muteBtn, ptzBtn, micBtn, alarmBtn, snapBtn]),
+						E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [muteBtn, lightBtn, ptzBtn, micBtn, alarmBtn, snapBtn]),
 						E('div', { 'style': 'display:flex;gap:6px' }, [tlBtn, fsBtn])
 					])
 				]);
@@ -857,6 +929,7 @@ return view.extend({
 		function renderTimelineStudio() {
 			self.stopAllStreams();
 			wallEl = null;
+			state.showPtz = false;
 			if (colsSeg) colsSeg.style.display = 'none';
 			if (!state.selectedCam && wallCams.length > 0) state.selectedCam = wallCams[0].name;
 
@@ -913,7 +986,11 @@ return view.extend({
 			});
 			var tlTooltip = E('div', { 'class': 'nvr-tl-tooltip' }, '00:00:00');
 			var tlTrack = E('div', { 'class': 'nvr-tl-track-outer' }, [tlCanvas, tlTooltip]);
-			var ptzOverlayEl = (camObj.managed && camObj.section)
+			var stageCaps = camObj.capabilities || {};
+			var stageHasPtz = !!(camObj.managed && camObj.section && stageCaps.ptz !== false);
+			var stageHasTalkWs = !!(camObj.managed && camObj.section && stageCaps.talk_ws !== false);
+			var stageHasFlood = !!(camObj.managed && camObj.section && stageCaps.floodlight === true);
+			var ptzOverlayEl = stageHasPtz
 				? buildPtzPadEl(camObj.section, false, self._blurCleanups)
 				: E('div', { 'class': 'nvr-ptz-overlay', 'style': 'display:none' });
 			var stageWrap;
@@ -923,16 +1000,27 @@ return view.extend({
 			var zoomBtns = [];
 			var zoomSteps = [24, 6, 1, 0.25];
 			var tlSeq = 0;
+			var plus30Btn = E('button', {
+				'type': 'button',
+				'class': 'nvr-btn nvr-btn-sm',
+				'disabled': '',
+				'click': function() {
+					if (state.playheadSec !== null) playAtSeconds(state.playheadSec + 30, 600);
+				}
+			}, '+30s');
 
 			function updateZoomActiveUI() {
 				zoomBtns.forEach(function(zb) {
-					zb.el.classList.toggle('active', zb.h === state.zoomHours);
+					var act = (zb.h === state.zoomHours);
+					zb.el.classList.toggle('active', act);
+					zb.el.setAttribute('aria-pressed', act ? 'true' : 'false');
 				});
 			}
 
 			function startStageLive() {
 				state.isLive = true;
 				state.playheadSec = null;
+				plus30Btn.disabled = true;
 				liveNowBtn.classList.add('is-live');
 				liveNowBtn.textContent = _('● LIVE');
 				if (whep) {
@@ -956,6 +1044,7 @@ return view.extend({
 				var dur = durationSec || 600;
 				state.isLive = false;
 				state.playheadSec = sec;
+				plus30Btn.disabled = false;
 				activePlaybackStartSec = sec;
 				activePlaybackDur = dur;
 				liveNowBtn.classList.remove('is-live');
@@ -1147,14 +1236,17 @@ return view.extend({
 			function loadTimelineData() {
 				var seq = ++tlSeq;
 				dom.content(clipListEl, E('div', { 'class': 'nvr-empty' }, _('Loading recorded timeline...')));
-				callGetTimeline(recPath, '').then(function(r) {
+				callGetTimeline(recPath, state.selectedDate).then(function(r) {
 					if (seq !== tlSeq || !document.body.contains(clipListEl)) return;
 					var res = r || {};
 					var allFiles = res.files || [];
 
-					// Build local-date index from both spans & files
+					// Build local-date index from server dates, spans & files
 					var dateSet = {};
 					dateSet[todayLocalStr()] = true;
+					(res.dates || []).forEach(function(dstr) {
+						if (dstr) dateSet[dstr] = true;
+					});
 					(res.spans || []).forEach(function(sp) {
 						var ms = Date.parse(sp.start);
 						if (!isNaN(ms)) dateSet[localDateStrFromMs(ms)] = true;
@@ -1297,9 +1389,13 @@ return view.extend({
 				var b = E('button', {
 					'type': 'button',
 					'class': 'nvr-seg-btn' + (sp === state.speed ? ' active' : ''),
+					'aria-pressed': (sp === state.speed) ? 'true' : 'false',
 					'click': function() {
 						state.speed = sp;
-						speedBtns.forEach(function(x) { x.classList.toggle('active', x === b); });
+						speedBtns.forEach(function(x) {
+							x.classList.toggle('active', x === b);
+							x.setAttribute('aria-pressed', x === b ? 'true' : 'false');
+						});
 						if (!state.isLive) stageVideo.playbackRate = sp;
 					}
 				}, sp + 'x');
@@ -1314,6 +1410,7 @@ return view.extend({
 				var b = E('button', {
 					'type': 'button',
 					'class': 'nvr-seg-btn' + (z.h === state.zoomHours ? ' active' : ''),
+					'aria-pressed': (z.h === state.zoomHours) ? 'true' : 'false',
 					'click': function() {
 						state.zoomHours = z.h;
 						var anchor = (state.playheadSec !== null) ? state.playheadSec : localNowSecOfDay();
@@ -1353,10 +1450,27 @@ return view.extend({
 				if (!needHttps) stageToastTimer = setTimeout(function() { stageToast.style.display = 'none'; }, 4000);
 			}
 
+			var stageMuteBtn = E('button', {
+				'type': 'button', 'class': 'nvr-icon-btn',
+				'aria-label': _('Unmute stage audio'),
+				'aria-pressed': 'false',
+				'click': function() {
+					stageVideo.muted = !stageVideo.muted;
+					syncStageMuteUi();
+				}
+			}, '🔇 Muted');
+			function syncStageMuteUi() {
+				stageMuteBtn.textContent = stageVideo.muted ? '🔇 Muted' : '🔊 Audio';
+				stageMuteBtn.setAttribute('aria-label', stageVideo.muted ? _('Unmute stage audio') : _('Mute stage audio'));
+				stageMuteBtn.setAttribute('aria-pressed', stageVideo.muted ? 'false' : 'true');
+			}
+			stageVideo.addEventListener('volumechange', syncStageMuteUi);
+
 			var ptzToggleBtn = '';
 			var stageMicBtn = '';
 			var stageAlarmBtn = '';
-			if (camObj.managed && camObj.section) {
+			var stageLightBtn = '';
+			if (stageHasPtz) {
 				ptzToggleBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
 					'aria-label': _('Toggle PTZ controls'),
@@ -1368,12 +1482,18 @@ return view.extend({
 						ptzToggleBtn.setAttribute('aria-pressed', state.showPtz ? 'true' : 'false');
 					}
 				}, '🕹️ PTZ');
-
+			}
+			if (stageHasTalkWs) {
 				var stageAudio = new CameraAudioBackchannel(camObj.section, stageVideo, function(ast, msg) {
-					stageMicBtn.classList.toggle('is-talking', ast === 'talking' || ast === 'connecting_talk');
+					var talking = (ast === 'talking' || ast === 'connecting_talk');
+					var alarming = (ast === 'alarm' || ast === 'connecting_alarm');
+					stageMicBtn.classList.toggle('is-talking', talking);
+					stageMicBtn.setAttribute('aria-pressed', talking ? 'true' : 'false');
 					stageMicBtn.textContent = (ast === 'talking') ? '🔴 Talking' : (ast === 'connecting_talk' ? '🎤 ...' : '🎤 Mic');
-					stageAlarmBtn.classList.toggle('is-alarm', ast === 'alarm' || ast === 'connecting_alarm');
+					stageAlarmBtn.classList.toggle('is-alarm', alarming);
+					stageAlarmBtn.setAttribute('aria-pressed', alarming ? 'true' : 'false');
 					stageAlarmBtn.textContent = (ast === 'alarm') ? '🚨 Stop' : (ast === 'connecting_alarm' ? '🚨 ...' : '🚨 Alarm');
+					syncStageMuteUi();
 					if (ast === 'need_https') showStageMsg(msg, true);
 					else if (ast === 'error') showStageMsg(msg, false);
 					else if (ast === 'talking' || ast === 'alarm') showStageMsg(msg, false);
@@ -1384,25 +1504,56 @@ return view.extend({
 				stageMicBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
 					'aria-label': _('Toggle 2-way talk microphone'),
+					'aria-pressed': 'false',
 					'click': function() { stageAudio.toggleTalk(); }
 				}, '🎤 Mic');
 
 				stageAlarmBtn = E('button', {
 					'type': 'button', 'class': 'nvr-icon-btn',
 					'aria-label': _('Toggle alarm siren'),
+					'aria-pressed': 'false',
 					'click': function() { stageAudio.toggleAlarm(); }
 				}, '🚨 Alarm');
 			}
-
-			var stageMuteBtn = E('button', {
-				'type': 'button', 'class': 'nvr-icon-btn',
-				'aria-label': _('Unmute stage audio'),
-				'click': function() {
-					stageVideo.muted = !stageVideo.muted;
-					stageMuteBtn.textContent = stageVideo.muted ? '🔇 Muted' : '🔊 Audio';
-					stageMuteBtn.setAttribute('aria-label', stageVideo.muted ? _('Unmute stage audio') : _('Mute stage audio'));
-				}
-			}, '🔇 Muted');
+			if (stageHasFlood) {
+				var stageBulbOn = null;
+				stageLightBtn = E('button', {
+					'type': 'button', 'class': 'nvr-icon-btn',
+					'aria-label': _('Toggle E26 floodlight'),
+					'aria-pressed': 'false',
+					'click': function() {
+						stageLightBtn.disabled = true;
+						var applyStageLight = function(curOn) {
+							var nextOn = !curOn;
+							callSdSetConfig(camObj.section, { floodlight: nextOn ? '1' : '0' }).then(function(r) {
+								stageLightBtn.disabled = false;
+								if (r && r.code === 0) {
+									stageBulbOn = nextOn;
+									stageLightBtn.classList.toggle('is-active', stageBulbOn);
+									stageLightBtn.setAttribute('aria-pressed', stageBulbOn ? 'true' : 'false');
+									stageLightBtn.textContent = stageBulbOn ? '💡 Light ON' : '💡 Light OFF';
+									showStageMsg(stageBulbOn ? _('E26 Floodlight ON') : _('E26 Floodlight OFF'), false);
+								} else {
+									showStageMsg((r && r.output) || _('Light toggle failed'), false);
+								}
+							}).catch(function(err) {
+								stageLightBtn.disabled = false;
+								showStageMsg(_('Light error: ') + String((err && err.message) || err), false);
+							});
+						};
+						if (stageBulbOn === null) {
+							callSdStatus(camObj.section).then(function(sr) {
+								var ccf = (sr && sr.config) || {};
+								var cst = (sr && sr.status) || {};
+								var cur = !!(ccf.floodlight === true || ccf.floodlight === 1 || ccf.floodlight === '1' || cst.floodlight === true || cst.floodlight === 1 || cst.floodlight === '1');
+								applyStageLight(cur);
+							}).catch(function() { applyStageLight(false); });
+						} else {
+							applyStageLight(stageBulbOn);
+						}
+					}
+				}, '💡 Light');
+			}
 
 			var nativeUrl = webrtcBase + '/' + encodeURIComponent(state.selectedCam) + '/';
 
@@ -1413,6 +1564,7 @@ return view.extend({
 					E('div', { 'class': 'nvr-glass-chip' }, [hudDot, hudText]),
 					E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap' }, [
 						stageMuteBtn,
+						stageLightBtn,
 						ptzToggleBtn,
 						stageMicBtn,
 						stageAlarmBtn,
@@ -1446,11 +1598,12 @@ return view.extend({
 									var base = (state.playheadSec !== null) ? state.playheadSec : localNowSecOfDay();
 									playAtSeconds(base - 30, 600);
 								} }, '-30s'),
+								plus30Btn,
 								E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() {
-									if (state.playheadSec !== null) playAtSeconds(state.playheadSec + 30, 600);
-								} }, '+30s'),
-								E('button', { 'type': 'button', 'class': 'nvr-btn nvr-btn-sm', 'click': function() {
-									if (state.playheadSec === null) { alert('Click a blue/purple bar on the timeline first to export a 5-minute MP4 clip.'); return; }
+									if (state.playheadSec === null) {
+										ui.addNotification(null, E('p', {}, _('Click a blue/purple bar on the timeline first to export a 5-minute MP4 clip.')), 'info');
+										return;
+									}
 									var iso = new Date(localDayStartMs(state.selectedDate) + state.playheadSec * 1000).toISOString();
 									window.open(playbackBase + '/get?path=' +
 										encodeURIComponent(recPath) + '&start=' + encodeURIComponent(iso) + '&duration=300&format=mp4', '_blank', 'noopener,noreferrer');
@@ -1543,13 +1696,15 @@ return view.extend({
 			state.mode = newMode;
 			modeWallBtn.classList.toggle('active', newMode === 'wall');
 			modeTlBtn.classList.toggle('active', newMode === 'timeline');
+			modeWallBtn.setAttribute('aria-pressed', newMode === 'wall' ? 'true' : 'false');
+			modeTlBtn.setAttribute('aria-pressed', newMode === 'timeline' ? 'true' : 'false');
 			if (newMode === 'wall') renderLiveWall();
 			else renderTimelineStudio();
 		}
 
 		// Top Mode Switcher (Live Wall | 24h Timeline)
-		modeWallBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn active', 'click': function() { switchMode('wall'); } }, _('Live Wall'));
-		modeTlBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn', 'click': function() { switchMode('timeline'); } }, _('24h Timeline'));
+		modeWallBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn active', 'aria-pressed': 'true', 'click': function() { switchMode('wall'); } }, _('Live Wall'));
+		modeTlBtn = E('button', { 'type': 'button', 'class': 'nvr-seg-btn', 'aria-pressed': 'false', 'click': function() { switchMode('timeline'); } }, _('24h Timeline'));
 
 		var colBtns = [];
 		colsSeg = E('div', { 'class': 'nvr-segmented' }, [

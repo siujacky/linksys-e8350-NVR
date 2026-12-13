@@ -1,12 +1,14 @@
 #!/bin/sh
 set -e
+umask 077
 
 . /lib/functions.sh
 
 OUT="/etc/mediamtx/mediamtx.yml"
 CUSTOM="/etc/mediamtx/mediamtx.custom.yml"
-TMP="${OUT}.tmp"
+TMP="${OUT}.tmp.$$"
 mkdir -p /etc/mediamtx
+[ -f /etc/config/cctv_nvr ] && chmod 0600 /etc/config/cctv_nvr 2>/dev/null || true
 
 config_load cctv_nvr
 
@@ -39,25 +41,48 @@ config_get_bool TIER_ENABLED main tier_enabled 1
 config_get_bool PRUNE_ENABLED main prune_enabled 1
 
 yn() { [ "$1" = "1" ] && echo "yes" || echo "no"; }
+safe_port() {
+	case "$1" in
+		''|*[!0-9]*) echo "$2" ;;
+		*) if [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; then echo "$1"; else echo "$2"; fi ;;
+	esac
+}
+safe_dur() {
+	if printf '%s' "$1" | grep -qE '^[0-9]+(ms|s|m|h|d)$'; then echo "$1"; else echo "$2"; fi
+}
+
+case "$LOG_LEVEL" in error|warn|info|debug) ;; *) LOG_LEVEL="info" ;; esac
+case "$HLS_VARIANT" in lowLatency|fmp4|mpegts) ;; *) HLS_VARIANT="lowLatency" ;; esac
+case "$DEF_FORMAT" in fmp4|mpegts) ;; *) DEF_FORMAT="fmp4" ;; esac
+DEF_SEGMENT=$(safe_dur "$DEF_SEGMENT" "10m")
+API_PORT=$(safe_port "$API_PORT" "9997")
+METRICS_PORT=$(safe_port "$METRICS_PORT" "9998")
+PLAYBACK_PORT=$(safe_port "$PLAYBACK_PORT" "9996")
+RTSP_PORT=$(safe_port "$RTSP_PORT" "554")
+RTMP_PORT=$(safe_port "$RTMP_PORT" "1935")
+HLS_PORT=$(safe_port "$HLS_PORT" "8888")
+WEBRTC_PORT=$(safe_port "$WEBRTC_PORT" "8889")
+WEBRTC_UDP_PORT=$(safe_port "$WEBRTC_UDP_PORT" "8189")
+SRT_PORT=$(safe_port "$SRT_PORT" "8890")
 
 # Sync cron jobs for tiering mover & HDD pruner
 CRON_FILE="/etc/crontabs/root"
 mkdir -p /etc/crontabs
 touch "$CRON_FILE"
-grep -v '# cctv-nvr-managed$' "$CRON_FILE" > "${CRON_FILE}.tmp" || true
+grep -v '# cctv-nvr-managed$' "$CRON_FILE" > "${CRON_FILE}.tmp.$$" || true
 if [ "$TIER_ENABLED" = "1" ]; then
-	echo "*/30 * * * * /usr/sbin/nvr-tier-mover.sh # cctv-nvr-managed" >> "${CRON_FILE}.tmp"
+	echo "*/30 * * * * /usr/sbin/nvr-tier-mover.sh # cctv-nvr-managed" >> "${CRON_FILE}.tmp.$$"
 fi
 if [ "$PRUNE_ENABLED" = "1" ]; then
-	echo "15 * * * * /usr/sbin/nvr-prune-hdd.sh # cctv-nvr-managed" >> "${CRON_FILE}.tmp"
+	echo "15 * * * * /usr/sbin/nvr-prune-hdd.sh # cctv-nvr-managed" >> "${CRON_FILE}.tmp.$$"
 fi
-mv "${CRON_FILE}.tmp" "$CRON_FILE"
+mv "${CRON_FILE}.tmp.$$" "$CRON_FILE"
 /etc/init.d/cron reload >/dev/null 2>&1 || true
 
 # If user enabled Custom Raw YAML override and file exists, use it directly
 if [ "$CUSTOM_YAML" -eq 1 ] && [ -s "$CUSTOM" ]; then
 	cp "$CUSTOM" "$OUT"
-	chmod 0644 "$OUT"
+	chmod 0600 "$OUT"
 	exit 0
 fi
 
@@ -121,6 +146,8 @@ webrtcLocalUDPAddress: :${WEBRTC_UDP_PORT}
 srt: $(yn "$SRT_EN")
 srtAddress: :${SRT_PORT}
 
+moq: no
+
 pathDefaults:
   sourceOnDemand: no
   record: no
@@ -138,7 +165,7 @@ REC_BASES=" "
 
 emit_camera() {
 	local sec="$1"
-	local enabled name source transport record storage segment delete_after
+	local enabled name source transport record record_mode storage segment delete_after
 	config_get_bool enabled "$sec" enabled 0
 	[ "$enabled" -eq 1 ] || return 0
 
@@ -146,58 +173,98 @@ emit_camera() {
 	config_get source "$sec" source ""
 	config_get transport "$sec" transport "tcp"
 	config_get_bool record "$sec" record 0
+	config_get record_mode "$sec" record_mode "continuous"
 	config_get storage "$sec" storage "pool"
 	config_get segment "$sec" segment "$DEF_SEGMENT"
 	config_get delete_after "$sec" delete_after "0s"
 
 	name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9_/-')
+	source=$(printf '%s' "$source" | tr -d '\r\n')
 	[ -n "$name" ] || return 0
 	[ -n "$source" ] || return 0
+
+	case "$transport" in tcp|udp|automatic) ;; *) transport="tcp" ;; esac
+	segment=$(safe_dur "$segment" "$DEF_SEGMENT")
+	delete_after=$(safe_dur "$delete_after" "0s")
 
 	local base_name
 	base_name=$(printf '%s' "$name" | tr 'A-Z' 'a-z' | sed -E 's/[_-]sub$//')
 
 	local rec_flag="no"
-	local rec_dir="${POOL_MOUNT}/recordings"
+	local rec_dir="${DEF_REC_DIR}"
+	local tier_ok=0
+
+	case "$storage" in
+		pool)
+			if [ "$POOL_READY" = "1" ]; then
+				rec_dir="${POOL_MOUNT}/recordings"; tier_ok=1
+			elif [ "$SSD_READY" = "1" ]; then
+				rec_dir="${SSD_MOUNT}/recordings"; tier_ok=1
+			elif [ "$HDD_READY" = "1" ]; then
+				rec_dir="${HDD_MOUNT}/recordings"; tier_ok=1
+			fi
+			;;
+		ssd)
+			if [ "$SSD_READY" = "1" ]; then
+				rec_dir="${SSD_MOUNT}/recordings"; tier_ok=1
+			elif [ "$HDD_READY" = "1" ]; then
+				rec_dir="${HDD_MOUNT}/recordings"; tier_ok=1
+			fi
+			;;
+		hdd)
+			if [ "$HDD_READY" = "1" ]; then
+				rec_dir="${HDD_MOUNT}/recordings"; tier_ok=1
+			fi
+			;;
+	esac
 
 	if [ "$record" -eq 1 ]; then
-		case "$REC_BASES" in
-			*" ${base_name} "*)
-				logger -t cctv-nvr "WARNING: Skipping duplicate recording on $name (camera '$base_name' already records another stream; only one stream per camera allowed)"
-				rec_flag="no"
-				;;
-			*)
-				case "$storage" in
-					pool)
-						if [ "$POOL_READY" = "1" ]; then
-							rec_dir="${POOL_MOUNT}/recordings"; rec_flag="yes"
-						elif [ "$SSD_READY" = "1" ]; then
-							rec_dir="${SSD_MOUNT}/recordings"; rec_flag="yes"
-						elif [ "$HDD_READY" = "1" ]; then
-							rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
-						fi
-						;;
-					ssd)
-						if [ "$SSD_READY" = "1" ]; then
-							rec_dir="${SSD_MOUNT}/recordings"; rec_flag="yes"
-						elif [ "$HDD_READY" = "1" ]; then
-							rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
-						fi
-						;;
-					hdd)
-						if [ "$HDD_READY" = "1" ]; then
-							rec_dir="${HDD_MOUNT}/recordings"; rec_flag="yes"
-						fi
-						;;
-				esac
-				if [ "$rec_flag" = "yes" ]; then
-					REC_BASES="${REC_BASES}${base_name} "
-				else
-					logger -t cctv-nvr "WARNING: Camera $name recording paused (no external storage mounted; protecting internal NAND flash)"
-				fi
-				;;
-		esac
+		if [ "$record_mode" = "event" ]; then
+			# Event-triggered mode: keep YAML record=no; cctv-nvr-eventd toggles PATCH record=true on events
+			rec_flag="no"
+		else
+			case "$REC_BASES" in
+				*" ${base_name} "*)
+					logger -t cctv-nvr "WARNING: Skipping duplicate recording on $name (camera '$base_name' already records another stream; only one stream per camera allowed)"
+					rec_flag="no"
+					;;
+				*)
+					if [ "$tier_ok" -eq 1 ]; then
+						rec_flag="yes"
+						REC_BASES="${REC_BASES}${base_name} "
+					else
+						logger -t cctv-nvr "WARNING: Camera $name recording paused (no external storage mounted; protecting internal NAND flash)"
+					fi
+					;;
+			esac
+		fi
 	fi
+
+	# Guard MediaMTX v1.21+ against bare-username (rtsp://user@host), empty-password (rtsp://user:@host),
+	# or empty-username (rtsp://:pass@host) RTSP URLs, which cause a fatal startup error.
+	case "$source" in
+		rtsp://*@*|rtsps://*@*)
+			local _scheme _rest _uinfo _hostpart _cred _u _p
+			_scheme="${source%%://*}"
+			_rest="${source#*://}"
+			_uinfo="${_rest%%/*}"
+			if [ "${_uinfo#*@}" != "$_uinfo" ]; then
+				_cred="${_uinfo%@*}"
+				_hostpart="${_rest#*@}"
+				if [ "${_cred#*:}" = "$_cred" ]; then
+					logger -t cctv-nvr "WARNING: Stripping empty-password username from $name RTSP source (MediaMTX requires either no user or user:pass)"
+					source="${_scheme}://${_hostpart}"
+				else
+					_u="${_cred%%:*}"
+					_p="${_cred#*:}"
+					if [ -z "$_u" ] || [ -z "$_p" ]; then
+						logger -t cctv-nvr "WARNING: Stripping empty-password username from $name RTSP source (MediaMTX requires either no user or user:pass)"
+						source="${_scheme}://${_hostpart}"
+					fi
+				fi
+			fi
+			;;
+	esac
 
 	local esc_source
 	esc_source=$(printf '%s' "$source" | sed "s/'/''/g")
@@ -220,4 +287,4 @@ cat >> "$TMP" <<'TAIL'
 TAIL
 
 mv "$TMP" "$OUT"
-chmod 0644 "$OUT"
+chmod 0600 "$OUT"

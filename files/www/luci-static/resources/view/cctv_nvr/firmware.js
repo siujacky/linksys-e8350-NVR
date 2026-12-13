@@ -75,7 +75,16 @@ function platformBadge(plat) {
 	if (plat === 'thingino-t23') {
 		return E('span', { class: 'nvr-pill nvr-pill-purple' }, [_('Thingino T23')]);
 	}
-	return E('span', { class: 'nvr-pill nvr-pill-blue' }, [_('Swann SE3KPT')]);
+	if (plat === 'swann-se3kpt') {
+		return E('span', { class: 'nvr-pill nvr-pill-blue' }, [_('Swann SE3KPT')]);
+	}
+	if (plat === 'wyze-bulbcam-t41nq') {
+		return E('span', { class: 'nvr-pill nvr-pill-orange' }, [_('Wyze Bulb T41NQ')]);
+	}
+	if (plat === 'open-ak3918') {
+		return E('span', { class: 'nvr-pill nvr-pill-orange' }, [_('Open AK3918')]);
+	}
+	return E('span', { class: 'nvr-pill nvr-pill-gray' }, [plat ? String(plat) : _('Unknown')]);
 }
 
 function modeBadge(img) {
@@ -84,12 +93,18 @@ function modeBadge(img) {
 			? E('span', { class: 'nvr-pill nvr-pill-orange' }, [_('Full 8 MiB')])
 			: E('span', { class: 'nvr-pill nvr-pill-green' }, [_('RootFS')]);
 	}
-	return img.legacy_ok
-		? E('span', { class: 'nvr-pill nvr-pill-green' }, [_('A/B & Legacy')])
-		: E('span', { class: 'nvr-pill nvr-pill-orange' }, [_('A/B Only (>2 MiB)')]);
+	if (img.platform === 'swann-se3kpt') {
+		return img.legacy_ok
+			? E('span', { class: 'nvr-pill nvr-pill-green' }, [_('A/B & Legacy')])
+			: E('span', { class: 'nvr-pill nvr-pill-orange' }, [_('A/B Only (>2 MiB)')]);
+	}
+	return E('span', { class: 'nvr-pill nvr-pill-gray' }, [String(img.mode || 'custom')]);
 }
 
 function otaModeLabel(cam) {
+	if (cam.ota_mode === 'unsupported_platform') {
+		return _('Local / USB / SD Updater Only');
+	}
 	if (cam.platform === 'thingino-t23') {
 		const modes = Array.isArray(cam.ota_modes) && cam.ota_modes.length ? cam.ota_modes.join('/') : 'rootfs/full';
 		return _('Sysupgrade (') + modes + ')';
@@ -102,6 +117,18 @@ function otaModeLabel(cam) {
 	if (cam.ota_mode === 'legacy_mtd3') return _('Legacy mtd3 (RAM-staged)');
 	if (cam.ota_mode === 'legacy_mtd3_unavailable') return _('Legacy (Update via SD once)');
 	return String(cam.ota_mode || 'unknown');
+}
+
+function isValidPrivateIpv4(ip) {
+	const m = /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/.exec(String(ip || '').trim());
+	if (!m) return false;
+	const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
+	if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+	if (`${a}.${b}.${c}.${d}` !== String(ip || '').trim()) return false;
+	if (a === 10) return !(b === 0 && c === 0 && d === 0) && !(b === 255 && c === 255 && d === 255);
+	if (a === 172 && b >= 16 && b <= 31) return !(b === 16 && c === 0 && d === 0) && !(b === 31 && c === 255 && d === 255);
+	if (a === 192 && b === 168) return !(c === 0 && d === 0) && !(c === 255 && d === 255);
+	return false;
 }
 
 function phasePill(phase) {
@@ -255,11 +282,18 @@ return view.extend({
 		regSubmitBtn.addEventListener('click', () => {
 			if (!pendingUploadMeta) return;
 			regErrEl.style.display = 'none';
+			const verStr = regVerInp.value.trim();
+			if (!verStr) {
+				regErrEl.textContent = _('Please enter a version label for this firmware image.');
+				regErrEl.style.display = 'block';
+				regVerInp.focus();
+				return;
+			}
 			regSubmitBtn.disabled = true;
 			callRegisterUpload(
 				UPLOAD_TMP_PATH,
 				pendingUploadMeta.name,
-				regVerInp.value.trim(),
+				verStr,
 				regPlatSel.value,
 				regModelInp.value.trim(),
 				regNotesInp.value.trim()
@@ -319,6 +353,11 @@ return view.extend({
 			])
 		]);
 
+		addThinginoDlg.addEventListener('close', () => {
+			addKeyInp.value = '';
+			addPassInp.value = '';
+		});
+
 		addSubmitBtn.addEventListener('click', () => {
 			addErrEl.style.display = 'none';
 			const cname = addNameInp.value.trim();
@@ -328,8 +367,8 @@ return view.extend({
 				addErrEl.style.display = 'block';
 				return;
 			}
-			if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(cip)) {
-				addErrEl.textContent = _('Enter a valid private IPv4 address (e.g. 192.168.1.117 or 10.10.20.160).');
+			if (!isValidPrivateIpv4(cip)) {
+				addErrEl.textContent = _('Enter a valid private IPv4 address (10.x.x.x, 172.16-31.x.x, or 192.168.x.x).');
 				addErrEl.style.display = 'block';
 				return;
 			}
@@ -425,12 +464,11 @@ return view.extend({
 			});
 		}
 
-		function startRollingOutdated() {
+		function getEligibleBatch() {
 			const cams = fleetData.cameras || [];
 			const images = libData.images || [];
 			const imgMap = {};
-			images.forEach((im) => { imgMap[im.id] = im; });
-
+			images.forEach((im) => { if (im && im.file_exists !== false) imgMap[im.id] = im; });
 			const batch = [];
 			cams.forEach((c) => {
 				if (!c.online || !c.update_available || !c.ota_supported) return;
@@ -440,6 +478,11 @@ return view.extend({
 				if (c.ota_mode === 'legacy_mtd3' && !img.legacy_ok) return;
 				batch.push({ cam: c, img: img });
 			});
+			return batch;
+		}
+
+		function startRollingOutdated() {
+			const batch = getEligibleBatch();
 			if (!batch.length) {
 				ui.addNotification(null, E('p', {}, [_('No eligible online outdated cameras with a compatible firmware selected.')]), 'info');
 				return;
@@ -486,8 +529,12 @@ return view.extend({
 					E('div', { class: 'nvr-kpi-label' }, [_('Managed Cameras')]),
 					E('div', { class: 'nvr-kpi-value' }, [onlineCount + ' / ' + cams.length + _(' Online')]),
 					E('div', { class: 'nvr-kpi-meta' }, [
-						cams.filter((c) => c.platform === 'swann-se3kpt').length + _(' Swann · ') +
-						cams.filter((c) => c.platform === 'thingino-t23').length + _(' Thingino')
+						[
+							cams.filter((c) => c.platform === 'swann-se3kpt').length + _(' Swann'),
+							cams.filter((c) => c.platform === 'thingino-t23').length + _(' Thingino'),
+							cams.filter((c) => c.platform === 'wyze-bulbcam-t41nq').length ? (cams.filter((c) => c.platform === 'wyze-bulbcam-t41nq').length + _(' Wyze')) : '',
+							cams.filter((c) => c.platform !== 'swann-se3kpt' && c.platform !== 'thingino-t23' && c.platform !== 'wyze-bulbcam-t41nq').length ? (cams.filter((c) => c.platform !== 'swann-se3kpt' && c.platform !== 'thingino-t23' && c.platform !== 'wyze-bulbcam-t41nq').length + _(' Other')) : ''
+						].filter(Boolean).join(' · ')
 					])
 				]),
 				E('div', { class: 'nvr-kpi' }, [
@@ -521,22 +568,28 @@ return view.extend({
 			const rows = imgs.map((img) => {
 				const actions = [];
 				if (!img.recommended) {
-					actions.push(E('button', {
+					const recBtn = E('button', {
 						type: 'button',
 						class: 'nvr-btn nvr-btn-sm nvr-btn-soft-blue',
 						disabled: running ? '' : null,
 						click: () => {
+							recBtn.disabled = true;
 							callSetRecommended(img.id).then((res) => {
+								recBtn.disabled = false;
 								if (!res || !res.ok) {
 									ui.addNotification(null, E('p', {}, [_('Failed: ') + String((res && res.error) || 'unknown')]), 'error');
 									return;
 								}
 								refreshAll();
+							}).catch((err) => {
+								recBtn.disabled = false;
+								ui.addNotification(null, E('p', {}, [_('Set recommended failed: ') + String((err && err.message) || err || 'unknown')]), 'error');
 							});
 						}
-					}, [_('Set Recommended')]));
+					}, [_('Set Recommended')]);
+					actions.push(recBtn);
 				}
-				actions.push(E('button', {
+				const delBtn = E('button', {
 					type: 'button',
 					class: 'nvr-btn nvr-btn-sm nvr-btn-danger',
 					disabled: running ? '' : null,
@@ -554,17 +607,23 @@ return view.extend({
 								])
 							],
 							onConfirm: () => {
+								delBtn.disabled = true;
 								callDeleteImage(img.id).then((res) => {
+									delBtn.disabled = false;
 									if (!res || !res.ok) {
 										ui.addNotification(null, E('p', {}, [_('Delete failed: ') + String((res && res.error) || 'unknown')]), 'error');
 										return;
 									}
 									refreshAll();
+								}).catch((err) => {
+									delBtn.disabled = false;
+									ui.addNotification(null, E('p', {}, [_('Delete error: ') + String((err && err.message) || err || 'unknown')]), 'error');
 								});
 							}
 						});
 					}
-				}, [_('Delete')]));
+				}, [_('Delete')]);
+				actions.push(delBtn);
 
 				return E('tr', {}, [
 					E('td', {}, [
@@ -595,13 +654,7 @@ return view.extend({
 			const imgs = libData.images || [];
 			const running = !!jobData.running;
 
-			let eligibleOutdated = 0;
-			cams.forEach((c) => {
-				if (c.online && c.update_available && c.ota_supported && !(c.ota_mode === 'legacy_mtd3' && c.legacy_too_large)) {
-					eligibleOutdated++;
-				}
-			});
-			updateAllBtn.disabled = running || (eligibleOutdated === 0);
+			updateAllBtn.disabled = running || (getEligibleBatch().length === 0);
 
 			if (!cams.length) {
 				fleetTbody.replaceChildren(E('tr', {}, [
@@ -630,6 +683,7 @@ return view.extend({
 					disabled: (running || compatImgs.length === 0) ? '' : null,
 					change: (ev) => {
 						selectedFwBySec[cam.section] = ev.target.value;
+						updateAllBtn.disabled = running || (getEligibleBatch().length === 0);
 					}
 				}, compatImgs.length ? compatImgs.map((im) => {
 					const warn = (cam.ota_mode === 'legacy_mtd3' && !im.legacy_ok) ? ' [>2 MiB!]' : '';
@@ -703,7 +757,7 @@ return view.extend({
 
 				const actBtns = [dryBtn, updBtn];
 				if (cam.platform === 'swann-se3kpt' && cam.ab_mode) {
-					actBtns.push(E('button', {
+					const rbBtn = E('button', {
 						type: 'button',
 						class: 'nvr-btn nvr-btn-sm nvr-btn-danger',
 						disabled: (running || !cam.online) ? '' : null,
@@ -719,18 +773,24 @@ return view.extend({
 									])
 								],
 								onConfirm: () => {
+									rbBtn.disabled = true;
 									callRollbackCamera(cam.section).then((res) => {
+										rbBtn.disabled = false;
 										if (!res || !res.ok) {
 											ui.addNotification(null, E('p', {}, [_('Rollback failed: ') + String((res && res.error) || 'unknown')]), 'error');
 											return;
 										}
 										ui.addNotification(null, E('p', {}, [String(res.message || _('Rollback triggered.'))]), 'info');
 										refreshAll();
+									}).catch((err) => {
+										rbBtn.disabled = false;
+										ui.addNotification(null, E('p', {}, [_('Rollback error: ') + String((err && err.message) || err || 'unknown')]), 'error');
 									});
 								}
 							});
 						}
-					}, [_('Rollback')]));
+					}, [_('Rollback')]);
+					actBtns.push(rbBtn);
 				}
 
 				return E('tr', {}, [

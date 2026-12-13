@@ -9,6 +9,19 @@ function canonicalCamBase(name) {
 	return String(name || '').trim().toLowerCase().replace(/[_-]sub$/, '');
 }
 
+function maskSourcePass(url) {
+	var s = String(url || '');
+	return s.replace(/^((?:rtsp|rtsps|rtmp|http|https|srt):\/\/[^\/@:]+):[^@]+@/i, '$1:****@');
+}
+
+function validateDuration(section_id, value) {
+	var v = String(value || '').trim();
+	if (!v || !/^[0-9]+(ms|s|m|h|d)$/.test(v)) {
+		return _('Duration must look like 0s, 10m, 1h, or 7d.');
+	}
+	return true;
+}
+
 return view.extend({
 	render: function() {
 		apple.injectCss();
@@ -63,7 +76,9 @@ return view.extend({
 		o.value('mpegts', 'MPEG-TS (.ts)');
 		o.default = 'fmp4';
 
-		o = s.taboption('protocols', form.Value, 'default_segment', _('Default Segment Duration')); o.default = '10m';
+		o = s.taboption('protocols', form.Value, 'default_segment', _('Default Segment Duration'));
+		o.default = '10m';
+		o.validate = validateDuration;
 
 		o = s.taboption('tiering', form.Flag, 'pool_enabled', _('Enable Seamless Single Folder (mergerfs)'),
 			_('Merges SSD Cache + HDD Archive into /mnt/nvr. New recordings hit SSD first so HDD sleeps; playback sees both drives seamlessly.'));
@@ -102,7 +117,27 @@ return view.extend({
 			}
 			return true;
 		};
-		o = s.option(form.Value, 'source', _('Source URL')); o.rmempty = false; o.placeholder = 'rtsp://admin:pass@10.10.20.11:554/stream1';
+		o = s.option(form.Value, 'source', _('Source URL'));
+		o.rmempty = false;
+		o.placeholder = 'rtsp://admin:pass@10.10.20.11:554/stream1';
+		o.cfgvalue = function(section_id) {
+			return maskSourcePass(uci.get('cctv_nvr', section_id, 'source') || '');
+		};
+		o.write = function(section_id, value) {
+			var v = String(value || '').trim();
+			var orig = String(uci.get('cctv_nvr', section_id, 'source') || '');
+			if (orig && v === maskSourcePass(orig)) {
+				return;
+			}
+			return form.Value.prototype.write.call(this, section_id, v);
+		};
+		o.validate = function(section_id, value) {
+			var v = String(value || '').trim();
+			if (!/^(rtsp|rtsps|rtmp|http|https|srt):\/\/\S+$/i.test(v)) {
+				return _('Source URL must start with rtsp://, rtsps://, rtmp://, http://, https://, or srt://.');
+			}
+			return true;
+		};
 		o = s.option(form.ListValue, 'transport', _('Transport'));
 		o.value('tcp', 'TCP'); o.value('udp', 'UDP'); o.value('automatic', 'Auto');
 		o.default = 'tcp';
@@ -163,8 +198,16 @@ return view.extend({
 			}
 		};
 
+		var savedRecBases = {};
 		recOpt.write = function(section_id, value) {
+			var nameOpt = this.section.getOption('name');
+			var curName = (nameOpt && nameOpt.formvalue(section_id)) || uci.get('cctv_nvr', section_id, 'name') || section_id;
+			var base = canonicalCamBase(curName);
 			if (value === '1') {
+				if (base && savedRecBases[base] && savedRecBases[base] !== section_id) {
+					return form.Flag.prototype.write.call(this, section_id, '0');
+				}
+				if (base) savedRecBases[base] = section_id;
 				clearSiblingRecord(this, section_id, false, true);
 			}
 			return form.Flag.prototype.write.call(this, section_id, value);
@@ -175,8 +218,8 @@ return view.extend({
 		o.value('ssd', 'SSD Cache (/mnt/ssd)');
 		o.value('hdd', 'HDD Archive (/mnt/hdd)');
 		o.default = 'pool';
-		o = s.option(form.Value, 'segment', _('Segment')); o.default = '10m'; o.modalonly = true;
-		o = s.option(form.Value, 'delete_after', _('MediaMTX Retention')); o.default = '0s'; o.modalonly = true;
+		o = s.option(form.Value, 'segment', _('Segment')); o.default = '10m'; o.modalonly = true; o.validate = validateDuration;
+		o = s.option(form.Value, 'delete_after', _('MediaMTX Retention')); o.default = '0s'; o.modalonly = true; o.validate = validateDuration;
 
 		return m.render().then(function(mapEl) {
 			var rtspPort = uci.get('cctv_nvr', 'main', 'rtsp_port') || '554';

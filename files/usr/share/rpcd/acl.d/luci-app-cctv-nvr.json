@@ -22,11 +22,7 @@
 				]
 			},
 			"uci": [
-				"cctv_nvr",
-				"fstab",
-				"dhcp",
-				"firewall",
-				"wireless"
+				"cctv_nvr"
 			]
 		},
 		"write": {
@@ -68,11 +64,7 @@
 				]
 			},
 			"uci": [
-				"cctv_nvr",
-				"fstab",
-				"dhcp",
-				"firewall",
-				"wireless"
+				"cctv_nvr"
 			]
 		}
 	}

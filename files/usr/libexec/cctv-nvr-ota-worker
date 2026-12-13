@@ -115,16 +115,19 @@ function dechunk_http(body) {
 	let out = '';
 	let pos = 0;
 	let total = length(body);
+	let saw_chunk = false;
 	while (pos < total) {
 		let crlf = index(body, '\r\n', pos);
 		if (crlf < 0) break;
-		let sz_line = trim(split(substr(body, pos, crlf - pos), ';')[0] || '0');
+		let sz_line = trim(split(substr(body, pos, crlf - pos), ';')[0] || '');
+		if (!match(sz_line, /^[0-9A-Fa-f]+$/)) break;
 		let sz = hex(sz_line);
+		saw_chunk = true;
 		if (!sz || sz <= 0) break;
 		out += substr(body, crlf + 2, sz);
 		pos = crlf + 2 + sz + 2;
 	}
-	return length(out) > 0 ? out : body;
+	return saw_chunk ? out : body;
 }
 
 function send_all(s, data, timeout_ms) {
@@ -398,6 +401,27 @@ function thingino_get_status(cam, auth_ref) {
 	return res;
 }
 
+function infer_cam_platform(cam, ai, ota) {
+	let explicit = lc(trim(
+		(ai && ai.platform) ||
+		(ota && ota.platform) ||
+		(cam && cam.cam_platform) ||
+		''
+	));
+	if (explicit) return explicit;
+	let hint_str = lc(sprintf('%s %s %s %s',
+		(ai && ai.model) || '',
+		(ai && ai.firmware) || '',
+		(ota && ota.model) || '',
+		(cam && cam.cam_model) || ''
+	));
+	if (match(hint_str, /wyze|bulbcam|t41/)) return 'wyze-bulbcam-t41nq';
+	if (match(hint_str, /ak3918|open-ak3918/)) return 'open-ak3918';
+	if (match(hint_str, /se3kpt|swann/)) return 'swann-se3kpt';
+	if (cam && cam.cam_type == 'thingino') return 'thingino-t23';
+	return '';
+}
+
 function load_camera_record(section) {
 	if (CAMERAS_JSON) {
 		let raw = readfile(CAMERAS_JSON);
@@ -414,6 +438,7 @@ function load_camera_record(section) {
 			user: c.user || (c.cam_type == 'thingino' ? 'root' : 'admin'),
 			pass: c.pass || '',
 			api_key: c.api_key || '',
+			cam_platform: c.cam_platform || '',
 			cam_model: c.cam_model || '',
 			cam_type: c.cam_type || ''
 		};
@@ -434,6 +459,7 @@ function load_camera_record(section) {
 		user: sec.cam_user || (sec.cam_type == 'thingino' ? 'root' : 'admin'),
 		pass: sec.cam_pass || '',
 		api_key: sec.cam_api_key || '',
+		cam_platform: sec.cam_platform || '',
 		cam_model: sec.cam_model || '',
 		cam_type: sec.cam_type || ''
 	};
@@ -449,8 +475,19 @@ function set_item(item, phase, percent, message, err) {
 
 function run_swann_update(item, cam, fw, img_path, dry_run) {
 	let tag = cam.name;
-	set_item(item, 'preflight', 5, 'Checking Swann OTA status...', '');
-	log_line(tag, `Preflight GET /api/ota/status on ${cam.ip}`);
+	set_item(item, 'preflight', 5, 'Checking Swann platform & OTA status...', '');
+	log_line(tag, `Preflight GET /api/adopt/info & /api/ota/status on ${cam.ip}`);
+
+	// Live cross-platform brick guard: verify /api/adopt/info does not report a foreign camera
+	let ai_r = swann_http('GET', cam, '/api/adopt/info', '', 4);
+	let ai = (ai_r.status == 200 && ai_r.json) ? ai_r.json : null;
+	let live_plat_ai = infer_cam_platform(cam, ai, null);
+	if (live_plat_ai && live_plat_ai != 'swann-se3kpt') {
+		let emsg = `Cross-platform brick guard: live camera reports platform "${live_plat_ai}", refusing Swann SE3KPT OTA.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
 
 	let pre = swann_http('GET', cam, '/api/ota/status', '', 5);
 	if (pre.status != 200 || !pre.json) {
@@ -460,6 +497,13 @@ function run_swann_update(item, cam, fw, img_path, dry_run) {
 		return false;
 	}
 	let ota = pre.json;
+	let live_plat = infer_cam_platform(cam, ai, ota);
+	if (live_plat && live_plat != 'swann-se3kpt') {
+		let emsg = `Cross-platform brick guard: /api/ota/status reports platform "${live_plat}", refusing Swann SE3KPT OTA.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
 	let ab_mode = !!ota.ab_mode;
 	let ota_mode = ota.ota_mode || (ab_mode ? 'ab_slots' : 'readonly');
 	item.ota_mode = ota_mode;
@@ -530,15 +574,18 @@ function run_swann_update(item, cam, fw, img_path, dry_run) {
 
 	let up = stream_file_http(cam.ip, cam.port, '/api/ota/upload', img_path, fw.size, build_upload_headers(auth_hdr), 90, on_prog);
 	if (up.status == 401 && cam.user && cam.pass) {
+		let auth2 = '';
 		let wm2 = match(up.headers, /WWW-Authenticate:[[:space:]]*(Digest[^\r\n]+)/i);
 		if (wm2) {
-			let auth2 = build_digest_auth(wm2[1], 'POST', '/api/ota/upload', cam.user, cam.pass);
-			if (auth2) {
-				log_line(tag, 'Received 401 stale nonce on upload; retrying once with fresh Digest nonce');
-				item.bytes_sent = 0;
-				set_item(item, 'uploading', 10, 'Retrying upload with fresh Digest nonce...', '');
-				up = stream_file_http(cam.ip, cam.port, '/api/ota/upload', img_path, fw.size, build_upload_headers(auth2), 90, on_prog);
-			}
+			auth2 = build_digest_auth(wm2[1], 'POST', '/api/ota/upload', cam.user, cam.pass) || '';
+		} else if (match(up.headers, /WWW-Authenticate:[[:space:]]*Basic/i)) {
+			auth2 = 'Basic ' + b64enc(`${cam.user}:${cam.pass}`);
+		}
+		if (auth2 && auth2 != auth_hdr) {
+			log_line(tag, 'Received 401 on upload; retrying once with fresh auth header');
+			item.bytes_sent = 0;
+			set_item(item, 'uploading', 10, 'Retrying upload with fresh authentication...', '');
+			up = stream_file_http(cam.ip, cam.port, '/api/ota/upload', img_path, fw.size, build_upload_headers(auth2), 90, on_prog);
 		}
 	}
 
@@ -614,8 +661,8 @@ function run_swann_update(item, cam, fw, img_path, dry_run) {
 		}
 
 		let post_sha = lc(post.fw_sha256 || ((written_slot == 'b') ? (post.sha_b || '') : (post.sha_a || '')));
-		if (post_sha && post_sha != lc(fw.sha256)) {
-			let emsg = `Post-reboot SHA-256 mismatch (expected ${substr(fw.sha256, 0, 12)}, got ${substr(post_sha, 0, 12)}).`;
+		if (!post_sha || post_sha != lc(fw.sha256)) {
+			let emsg = `Post-reboot SHA-256 mismatch (expected ${substr(fw.sha256, 0, 12)}, got ${post_sha ? substr(post_sha, 0, 12) : 'none'}).`;
 			log_line(tag, emsg);
 			set_item(item, 'failed', 95, emsg, emsg);
 			return false;
@@ -732,6 +779,13 @@ function run_thingino_update(item, cam, fw, img_path, dry_run) {
 	}
 
 	let cam_model = info.model || '';
+	let info_plat = lc(trim(info.platform || ''));
+	if ((info_plat && info_plat != 'thingino-t23') || match(lc(cam_model), /wyze|bulbcam|t41|ak3918|se3kpt|swann/)) {
+		let emsg = `Cross-platform brick guard: camera "${cam_model || info_plat}" is not a thingino-t23 target.`;
+		log_line(tag, emsg);
+		set_item(item, 'failed', 0, emsg, emsg);
+		return false;
+	}
 	if (fw.target_model && cam_model && cam_model != fw.target_model) {
 		let emsg = `Target board mismatch: camera is "${cam_model}", firmware targets "${fw.target_model}".`;
 		log_line(tag, emsg);
@@ -886,7 +940,7 @@ function acquire_lock() {
 		let pst = stat(`/proc/${existing}`);
 		if (pst) {
 			let cmd = readfile(`/proc/${existing}/cmdline`) || '';
-			if (index(cmd, 'cctv-nvr-ota-worker') >= 0 || index(cmd, 'ucode') >= 0) {
+			if (index(cmd, 'cctv-nvr-ota-worker') >= 0) {
 				return false;
 			}
 		}
@@ -956,7 +1010,7 @@ function main() {
 				section: sec,
 				name: cam ? cam.name : sec,
 				ip: cam ? cam.ip : '',
-				platform: tc.platform || (cam && cam.cam_type == 'thingino' ? 'thingino-t23' : 'swann-se3kpt'),
+				platform: tc.platform || infer_cam_platform(cam, null, null) || 'unknown',
 				fw_id: fw_id,
 				target_version: fw ? (fw.version || '') : '',
 				target_sha256: fw ? (fw.sha256 || '') : '',
@@ -1029,9 +1083,9 @@ function main() {
 				continue;
 			}
 
-			let cam_platform = (cam.cam_type == 'thingino') ? 'thingino-t23' : (item.platform || 'swann-se3kpt');
-			if (cam_platform != fw.platform) {
-				let emsg = `Platform mismatch: camera is ${cam_platform}, firmware is ${fw.platform}.`;
+			let cam_platform = item.platform || infer_cam_platform(cam, null, null) || 'unknown';
+			if (cam_platform == 'unknown' || cam_platform != fw.platform) {
+				let emsg = `Cross-platform brick guard: camera platform is "${cam_platform}", firmware is "${fw.platform}".`;
 				log_line(cam.name, emsg);
 				set_item(item, 'failed', 0, emsg, emsg);
 				failed++;
@@ -1062,8 +1116,13 @@ function main() {
 			let ok = false;
 			if (cam_platform == 'thingino-t23') {
 				ok = run_thingino_update(item, cam, fw, img_path, dry_run);
-			} else {
+			} else if (cam_platform == 'swann-se3kpt') {
 				ok = run_swann_update(item, cam, fw, img_path, dry_run);
+			} else {
+				let emsg = `Unsupported OTA platform "${cam_platform}" — remote OTA disabled to prevent cross-platform bricking.`;
+				log_line(cam.name, emsg);
+				set_item(item, 'failed', 0, emsg, emsg);
+				ok = false;
 			}
 
 			if (ok) {

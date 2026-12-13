@@ -624,11 +624,15 @@ return view.extend({
 						if (sub) actions.push(E('a', { 'class': 'nvr-btn nvr-btn-sm', 'href': webrtcSub, 'target': '_blank', 'rel': 'noopener noreferrer' }, 'SD'));
 						actions.push(E('a', { 'class': 'nvr-btn nvr-btn-sm', 'href': hlsMain, 'target': '_blank', 'rel': 'noopener noreferrer' }, 'HLS'));
 						if (mg && mg.section) {
+							var mgCaps = mg.capabilities || {};
+							var mgLabel = (mgCaps.ptz === false && mgCaps.floodlight)
+								? _('Bulb & Settings')
+								: (mgCaps.ptz === false ? _('Manage') : _('PTZ & Settings'));
 							actions.unshift(E('button', {
 								'type': 'button',
 								'class': 'nvr-btn nvr-btn-primary nvr-btn-sm',
 								'click': function() { sdPanel.openManageModal(mg.section, p.name, webrtcMain); }
-							}, _('PTZ & Settings')));
+							}, mgLabel));
 						}
 
 						return E('tr', {}, [
